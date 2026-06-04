@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Mirrorstone v1.0.2 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
 # v1.0:   AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
 #         raw typst passthrough disabled; parallel; mktemp randomized.
@@ -11,11 +11,12 @@ set -euo pipefail
 VERSION="1.0.2"
 # Prepend the usual per-user tool dirs so a caller that never sourced a login
 # profile (cron, systemd user units, desktop file managers) still finds the
-# toolchain: Homebrew on macOS, cargo's bin on Linux (where typst installs).
+# toolchain: Homebrew on macOS, ~/.local/bin (install.sh's symlink target) and
+# cargo's bin on Linux (where typst installs).
 # ${HOME:-} — set -u is already active, so a bare $HOME would abort if unset.
-export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.cargo/bin:$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin:${HOME:-}/.cargo/bin:/usr/bin:/bin:$PATH"
 
-INSTALL_DIR="${MIRRORSTONE_INSTALL_DIR:-$HOME/.local/share/mirrorstone}"
+INSTALL_DIR="${MIRRORSTONE_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mirrorstone}"
 HEADER_PATH="$INSTALL_DIR/md-pretty.typ"
 FILTER_PATH="$INSTALL_DIR/obsidian.lua"
 TMP_BASE="${TMPDIR:-/tmp}"
@@ -166,9 +167,9 @@ cat > "$pagesetup" <<'TYPST'
 #set par(leading: 0.95em, spacing: 1em, justify: true, first-line-indent: 1em)
 TYPST
 
-# Core count: nproc (Linux/coreutils) → sysctl (macOS) → 4. Neither is a hard dep;
-# an unknown core count just means the default fan-out width.
-ncpu="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+# Core count: nproc (Linux/coreutils) → sysctl (macOS) → getconf (POSIX) → 4.
+# None is a hard dep; an unknown core count just means the default fan-out width.
+ncpu="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 export MIRRORSTONE_PAGESETUP="$pagesetup" MIRRORSTONE_INSTALL_DIR LOGFILE TMP_BASE
 worklog="$(mktemp "${TMP_BASE%/}/mirrorstone_wlog.XXXXXX")"
 trap 'rm -f "$pagesetup" "$worklog"' EXIT INT TERM

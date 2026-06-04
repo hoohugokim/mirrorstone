@@ -1,0 +1,169 @@
+# Mirrorstone
+
+**A faithful PDF mirror of your Obsidian-style Markdown.**
+
+Mirrorstone converts Obsidian-flavored Markdown into a polished PDF that mirrors
+Obsidian's own rendering — callouts, wiki-links, math, CJK/Korean typography,
+tables — via **pandoc** (with a built-in Lua AST filter) → **typst**. No
+headless Electron, no Obsidian app required.
+
+> Obsidian is volcanic glass that was historically polished into mirrors.
+> Mirrorstone polishes your notes into a PDF that reflects the Obsidian look.
+
+It operates on pandoc's parsed document tree (not fragile regex over raw text),
+so math / code / links can't be corrupted by the styling passes. The runtime
+stack is just **pandoc + typst** — no `python3`.
+
+> **Note:** Mirrorstone is an independent project and is **not affiliated with
+> or endorsed by Obsidian** (obsidian.md). "Obsidian-style" describes the visual
+> target only.
+
+## Features
+
+- **Obsidian callouts** — `> [!type] Title` renders as a tinted, icon-bearing,
+  accent-bordered box (note/tip/warning/question/…), including tables and lists
+  inside a callout.
+- **Wiki-links** — `[[note]]`, `[[#heading]]`, `[[note|display]]`.
+- **Math** — inline/display `$…$` / `$$…$$`, with a fix for a pandoc→typst
+  sup/sub gluing bug.
+- **CJK / Korean typography** — Pretendard body font, justified body with
+  first-line indent, equal-width tables so wide CJK headers don't collapse,
+  zero-width breaks so long patent numbers / DOIs wrap in narrow cells.
+- **Parallel batch** — multiple files convert concurrently; one bad file
+  doesn't abort the rest.
+- **Security-conscious** — raw typst passthrough disabled, typst root scoped to
+  the document directory, render timeout, randomized temp files (see below).
+
+## Dependencies
+
+- **pandoc** (3.9+) — its built-in Lua 5.4 runs `obsidian.lua`; no external
+  filter process.
+- **typst** (0.14+) — PDF engine (`--pdf-engine=typst`).
+- **Pretendard** font — the primary body/heading family. Without it the output
+  falls back to system fonts (a warning is printed; bold weights may be lost).
+- **perl** — pre-pandoc text pass + a portable alarm-based render timeout
+  (ships with macOS).
+- **poppler** (`pdftotext`) — optional, only for the full test-suite assertions.
+
+```bash
+brew install pandoc typst poppler          # toolchain
+# Pretendard: https://github.com/orioncactus/pretendard (install the OTF/TTC)
+```
+
+## Install
+
+Copy the three files into `~/.local/share/mirrorstone/`:
+
+```bash
+mkdir -p ~/.local/share/mirrorstone
+cp mirrorstone obsidian.lua md-pretty.typ ~/.local/share/mirrorstone/
+chmod +x ~/.local/share/mirrorstone/mirrorstone
+```
+
+(Optional, macOS) add a Finder **Quick Action** via Automator → "Run Shell
+Script", input *as arguments*, with the body:
+
+```bash
+~/.local/share/mirrorstone/mirrorstone "$@"
+```
+
+Scope it to `net.daringfireball.markdown` + `public.plain-text` (not
+`public.item`) so it only appears for Markdown/plain-text files.
+
+## Usage
+
+```bash
+mirrorstone file1.md [file2.md ...]
+```
+
+Each input produces `<stem>.pdf` next to the source file (any extension is
+stripped, not just `.md`). Accepted inputs: `.md`, `.markdown`, `.mdown`,
+`.txt`; anything else is skipped (with a notification + log entry) and the batch
+exits non-zero. Multiple files convert **in parallel** (bounded at `hw.ncpu`); a
+single summary notification is shown at the end. `mirrorstone --help` /
+`--version` print the version.
+
+### Environment overrides
+
+| Variable | Purpose |
+|---|---|
+| `MIRRORSTONE_INSTALL_DIR` | Where `md-pretty.typ` + `obsidian.lua` live (default `~/.local/share/mirrorstone`). |
+| `MIRRORSTONE_LOG` | Log file path (default `$TMPDIR/mirrorstone_debug.log`). |
+| `MIRRORSTONE_SKIP_FONT_CHECK` | Skip the warn-only Pretendard font check. |
+
+(`MIRRORSTONE_PAGESETUP` / `MIRRORSTONE_WORKER_LOG` are internal contracts for
+the parallel `--convert-one` worker mode and are set automatically.)
+
+## How it works
+
+A small pre-pandoc text pass (perl) strips a BOM, strips colon-bearing YAML
+front-matter, and — only when a pipe table directly follows a callout title —
+inserts the blank line pandoc needs to parse it. Then pandoc runs `obsidian.lua`
+over the parsed AST. The filter is four passes plus a document-level pass:
+
+1. **callouts** — `> [!type] Title` blockquotes → a trusted
+   `#callout("type", "Title")[ … ]` typst block. The body keeps its parsed AST
+   (lists stay lists); `SoftBreak`s become `LineBreak`s except inside list
+   items. `type`/`title` are escaped for the typst string context.
+2. **wiki-links** — `[[note]]`, `[[#heading]]`, `[[note|display]]` →
+   `Link(display, ".")`, matched across the `Str`/`Space` run pandoc produces
+   (adjacent CJK wiki-links handled).
+3. **ZWSP hyphen-breaking** — inserts `U+200B` between digit-hyphen-digit in
+   prose. Descent is halted into `Link` / `Code` / `Math`, and URL-shaped tokens
+   are skipped, so link text, URL targets, code, and math are never touched.
+4. **math sup/sub repair** — after a `_`/`^` argument on a grouped base followed
+   by a letter or `\command`, insert an empty group `{}` so pandoc's typst
+   writer keeps the separating space (otherwise `(1-1/n)^n \to` glues into
+   `^narrow` and FATALs). Math-only.
+5. **filename → H1** — document-level: if the document doesn't begin with a
+   level-1 header, prepend one from the filename. The filename is passed as a
+   **custom `mirrorstonefile` metadata key** (not pandoc's `title`, which the
+   standalone template would render as an unwanted title page).
+
+`md-pretty.typ` carries the styling: Obsidian accent colors, callout boxes,
+equal-width table rebuild, italic-capable emphasis fallback, monochrome callout
+icons, justified Korean body typography, code/quote styling.
+
+## Security posture
+
+Threat model: users convert `.md` files that may be downloaded / untrusted,
+often via a Finder Quick Action whose working directory was `$HOME`.
+
+- **Raw typst passthrough is disabled** (`…-raw_attribute`), so an input fenced
+  block like ` ```{=typst} #read("~/.ssh/id_rsa") ``` ` is **not** turned into a
+  raw typst node — untrusted input cannot inject typst. Mirrorstone's own
+  callouts are unaffected: they are `RawBlock("typst", …)` nodes *constructed by
+  the filter after parsing*, which bypass the disabled reader extension.
+- **Typst root scoped to the document's directory** — pandoc runs with its CWD
+  set to the input file's own dir (all other paths absolute), so a note's own
+  relative `#image` resolves but the home tree is unreachable.
+- **Render timeout** — each conversion is wrapped in a portable perl-alarm
+  timeout (120s).
+- **Randomized temp files** — `mktemp` trailing-`X` templates with a `|| die`
+  guard (also enabling safe parallel workers).
+
+## Running the tests
+
+```bash
+tests/run.sh
+```
+
+Dependency-light bash. It combines **golden AST assertions** (feed a markdown
+string through `pandoc --lua-filter=obsidian.lua -t native` and assert on the
+node tree — wiki-links, ZWSP placement, callout emission, H1 injection, the
+prepass callout-table rule, …) with **end-to-end smokes** (run the real
+`mirrorstone` on self-contained fixtures and assert a non-empty PDF; where
+`pdftotext` is available, assert math / table cells / body survive and secrets
+do not leak — the raw-typst exfil guard, BOM / colon-YAML stripping,
+non-markdown skipping, an in-callout table, and a parallel batch with a bad
+file).
+
+## License
+
+[MIT](LICENSE) © 2026 Hoo Hugo Kim.
+
+## Acknowledgements
+
+[pandoc](https://pandoc.org) · [typst](https://typst.app) ·
+[Pretendard](https://github.com/orioncactus/pretendard). Visual target inspired
+by [Obsidian](https://obsidian.md)'s PDF export (unaffiliated).

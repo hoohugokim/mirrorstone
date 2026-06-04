@@ -1,0 +1,179 @@
+#!/bin/bash
+# Mirrorstone v1.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
+# v1.0: AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
+#       raw typst passthrough disabled; parallel; mktemp randomized.
+set -euo pipefail
+VERSION="1.0"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+INSTALL_DIR="${MIRRORSTONE_INSTALL_DIR:-$HOME/.local/share/mirrorstone}"
+HEADER_PATH="$INSTALL_DIR/md-pretty.typ"
+FILTER_PATH="$INSTALL_DIR/obsidian.lua"
+TMP_BASE="${TMPDIR:-/tmp}"
+LOGFILE="${MIRRORSTONE_LOG:-${TMP_BASE%/}/mirrorstone_debug.log}"
+
+# raw_attribute removed → untrusted input cannot inject typst passthrough.
+PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline-citations-raw_attribute"
+
+notify() {  # injection-safe: positional argv to `on run argv` (carried from v1.12)
+  local title="$1" message="$2" sound="${3:-}"
+  if command -v osascript >/dev/null; then
+    if [[ -n "$sound" ]]; then
+      osascript -e 'on run argv' -e '  display notification (item 1 of argv) with title (item 2 of argv) sound name (item 3 of argv)' -e 'end run' -- "$message" "$title" "$sound" >/dev/null 2>&1 || true
+    else
+      osascript -e 'on run argv' -e '  display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' -- "$message" "$title" >/dev/null 2>&1 || true
+    fi
+  elif command -v notify-send >/dev/null; then
+    notify-send "$title" "$message" >/dev/null 2>&1 || true
+  fi
+}
+die() { echo "mirrorstone: $1" >&2; echo "FATAL: $1" >> "$LOGFILE" 2>/dev/null || true; notify "mirrorstone ✗" "$1" "Basso"; exit 1; }
+
+# perl-alarm timeout (perl ships with macOS; avoids a coreutils dep)
+run_timeout() {  # run_timeout SECS cmd...
+  local secs="$1"; shift
+  # On timeout the SIGALRM handler kills the child and exits 124 (matching GNU
+  # timeout); without the explicit exit the parent's wait status would be the
+  # signal (15), and exit($?>>8) would mask the timeout as success (rc=0).
+  perl -e 'my $s=shift; my $p=fork; if($p==0){ exec @ARGV or exit 127 } local $SIG{ALRM}=sub{ kill "TERM",$p; waitpid $p,0; exit 124 }; alarm $s; waitpid $p,0; exit($?>>8)' "$secs" "$@"
+}
+
+# Pre-pandoc text pass (perl, no new dep). Three minimal, targeted transforms:
+#  1. Strip a leading BOM (U+FEFF).
+#  2. Strip colon-bearing YAML frontmatter — anchored so the opening `---` must be
+#     IMMEDIATELY followed by a non-blank line; a `---`/blank/content thematic
+#     break is left intact even if its body has a colon.
+#  3. Insert a blank quote line after an Obsidian callout marker (`> [!type] …`)
+#     ONLY when a PIPE TABLE directly follows (a header row then a `---`
+#     separator row). Obsidian lets a table abut the title line, but pandoc then
+#     folds it into the title paragraph and it renders as literal `|` text; the
+#     blank line lets pandoc parse it. We restrict to tables on purpose: a blank
+#     line before a TEXT body would make pandoc split the callout into two
+#     blockquotes (empty callout + a stray quote box), whereas a table does not
+#     split — so text/list bodies are left attached and stay tight to the title.
+#     FENCE-AWARE: callout syntax shown inside a ``` / ~~~ code block is untouched.
+# An unreadable source dies (exit!=0) rather than silently emitting an empty DST.
+prepass() {  # prepass SRC DST
+  perl -CSD -e '
+    local $/; open my $fh, "<", $ARGV[0] or die "cannot read $ARGV[0]: $!\n";
+    my $t = <$fh>;
+    $t =~ s/^\x{FEFF}//;
+    if ($t =~ /\A---\r?\n(?=\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
+      $t =~ s/\A---\r?\n.*?\r?\n---\r?\n//s;
+    }
+    my @ls = split /\n/, $t, -1; my @o; my $fence = 0;
+    for my $i (0 .. $#ls) {
+      my $l = $ls[$i];
+      $fence = !$fence if $l =~ /^[ \t]*(?:```|~~~)/;
+      push @o, $l;
+      next if $fence;
+      if ($l =~ /^([ \t]*>)[ \t]*\[!\w+\][-+]?/) {
+        my $pfx = $1;   # capture NOW — later no-group matches below clobber $1 to undef
+        if ($i + 2 <= $#ls
+            && $ls[$i+1] =~ /^[ \t]*>.*\|/                       # next: quoted row with a pipe
+            && $ls[$i+2] =~ /^[ \t]*>[ \t|:\-]*$/ && $ls[$i+2] =~ /-/) {  # then: a --- separator row
+          push @o, $pfx;   # a `>` continuation line keeps the table in the SAME blockquote
+        }
+      }
+    }
+    print join("\n", @o);
+  ' "$1" > "$2"
+}
+
+convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
+  local f="$1" pagesetup="$2"
+  [[ -f "$f" ]] || { echo "SKIP (not found): $f"; return 1; }
+  case "$f" in
+    *.md|*.markdown|*.mdown|*.txt) : ;;
+    *) echo "SKIP (not markdown): $f"; notify "Mirrorstone" "Skipped (not markdown): $(basename -- "$f")" "Basso"; return 1 ;;
+  esac
+  local dir base output tmpfile
+  dir="$(cd "$(dirname -- "$f")" && pwd)"
+  base="$(basename -- "$f")"; base="${base%.*}"
+  output="$dir/${base}.pdf"
+  tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
+  prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
+  local rc=0
+  # CWD = document dir so typst's root cannot reach the home tree; all paths absolute.
+  ( cd "$dir" && run_timeout 120 pandoc "$tmpfile" -o "$output" \
+      --pdf-engine=typst \
+      --lua-filter="$FILTER_PATH" \
+      --include-in-header="$HEADER_PATH" \
+      --include-before-body="$pagesetup" \
+      -M mirrorstonefile="$base" \
+      -V mainfont="Pretendard" -V fontsize="11pt" -V papersize="a4" \
+      --from="$PANDOC_FROM" --standalone ) || rc=$?
+  rm -f "$tmpfile"
+  # Require a non-empty PDF even when rc==0: belt-and-suspenders against any
+  # rc==0-with-no-file path (e.g. a future timeout regression).
+  if (( rc == 0 )) && [[ -s "$output" ]]; then
+    echo "SUCCESS: $output ($(du -h "$output" | cut -f1))"; return 0
+  else echo "FAILED (exit $rc): $f"; return 1; fi
+}
+
+# ── worker mode (used by the parallel fan-out in Task 12) ──
+if [[ "${1:-}" == "--convert-one" ]]; then
+  shift
+  rc=0
+  status="$(convert_one "$1" "${MIRRORSTONE_PAGESETUP:?}")" || rc=$?  # || guards set -e
+  # Non-fatal log write (matches die()'s pattern): a missing/unwritable log dir
+  # must never abort the worker under `set -e`.
+  printf '%s\n' "$status" >> "${MIRRORSTONE_WORKER_LOG:-$LOGFILE}" 2>/dev/null || true
+  exit $rc
+fi
+
+# ── prepass debug mode: emit the pre-pandoc text transform to stdout (for tests) ──
+if [[ "${1:-}" == "--prepass" ]]; then
+  prepass "${2:?usage: --prepass FILE}" /dev/stdout
+  exit $?
+fi
+
+# ── main: parse options, check deps/template, build the page-setup include once,
+#    then fan the per-file work out to bounded-concurrency `--convert-one` workers ──
+case "${1:-}" in
+  -h|--help) echo "Mirrorstone $VERSION"; echo "Usage: $(basename "$0") <file.md> ..."; exit 0;;
+  -V|--version) echo "Mirrorstone $VERSION"; exit 0;;
+esac
+(( $# > 0 )) || { echo "Usage: $(basename "$0") <file.md> ..." >&2; exit 64; }
+for c in pandoc typst; do command -v "$c" >/dev/null || die "Missing dependency: $c"; done
+[[ -f "$HEADER_PATH" ]] || die "Missing template: $HEADER_PATH"
+[[ -f "$FILTER_PATH" ]] || die "Missing filter: $FILTER_PATH"
+
+# Warn-only Pretendard check (SPD-3): once, in the parent. Never fatal — the doc
+# still renders with fallback fonts. Skipped via MIRRORSTONE_SKIP_FONT_CHECK=1 (tests)
+# or when fc-list is unavailable.
+if [[ "${MIRRORSTONE_SKIP_FONT_CHECK:-0}" != 1 ]] && command -v fc-list >/dev/null; then
+  # Capture first (a `fc-list | grep -q` pipeline trips pipefail via SIGPIPE).
+  case "$(fc-list 2>/dev/null || true)" in
+    *[Pp]retendard*) : ;;
+    *) echo "mirrorstone: warning: Pretendard font not found; falling back to system fonts" >&2 ;;
+  esac
+fi
+
+pagesetup="$(mktemp "${TMP_BASE%/}/mirrorstone_page.XXXXXX")" || die "mktemp failed"
+trap 'rm -f "$pagesetup"' EXIT INT TERM
+cat > "$pagesetup" <<'TYPST'
+#set page(margin: (top: 18mm, bottom: 16mm, left: 18mm, right: 18mm), numbering: none)
+#set par(leading: 0.95em, spacing: 1em, justify: true, first-line-indent: 1em)
+TYPST
+
+ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+export MIRRORSTONE_PAGESETUP="$pagesetup" MIRRORSTONE_INSTALL_DIR LOGFILE TMP_BASE
+worklog="$(mktemp "${TMP_BASE%/}/mirrorstone_wlog.XXXXXX")"
+trap 'rm -f "$pagesetup" "$worklog"' EXIT INT TERM
+export MIRRORSTONE_WORKER_LOG="$worklog"
+
+# Fan out: one `--convert-one` worker per file, bounded at ncpu. xargs returns
+# 123 if any invocation exits 1-125, which we map to overall failure.
+rc=0
+printf '%s\0' "$@" | xargs -0 -P "$ncpu" -n1 "$0" --convert-one || rc=$?
+
+# Merge worker log fragments into the main log (avoids interleaved block writes).
+cat "$worklog" >> "$LOGFILE" 2>/dev/null || true
+
+# Summary notification.
+ok_n="$(grep -c '^SUCCESS' "$worklog" 2>/dev/null || true)"        # grep -c prints 0 on no match
+fail_n="$(grep -cE '^(FAILED|SKIP)' "$worklog" 2>/dev/null || true)"
+if (( rc == 0 )); then notify "mirrorstone ✓" "Converted ${ok_n} file(s)" "Glass"
+else notify "mirrorstone ✗" "${ok_n} ok, ${fail_n} failed — see log" "Basso"; fi
+exit "$rc"

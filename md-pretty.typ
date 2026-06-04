@@ -1,0 +1,328 @@
+// md-pretty.typ — Obsidian-style PDF styling for Mirrorstone v1.0
+// Injected via pandoc --include-in-header.
+//
+// The rich callouts below are driven by the pandoc Lua filter (obsidian.lua),
+// which emits `#callout("type", "Title")[ body ]` as a filter-constructed
+// RawBlock("typst", …). The `callout()` function and `_callout_styles` map
+// (type → accent color + icon) live here; only the producer is the AST filter.
+//
+// Design rationale — the portable "why" behind the non-obvious choices:
+//   • Fonts: Pretendard static family (100–900 weight files) for body,
+//     headings, and code fallback. The Pretendard *variable* build registers
+//     only weight 400 with Typst (variable axes unsupported), so "bold"
+//     silently fell back to Regular; the static family exposes all nine real
+//     weights. Apple SD Gothic Neo stays only as a heading/code fallback for
+//     when Pretendard is missing — it is not required.
+//   • Tables: equal-width rebuild via `#show table`; the column-spec rewrite
+//     returns the figure unchanged unless pandoc emits `int` or `array`, so
+//     `auto`/unknown specs are never collapsed to a single column.
+//   • Inline code: rendered with `highlight` (breakable), not `box` (atomic).
+//     Snippets longer than `_inline_code_break_threshold` get ZWSP break
+//     opportunities injected after `_ / . , {` so long backticked paths can
+//     wrap inside narrow table cells; shorter snippets stay byte-exact for
+//     copy-paste fidelity.
+//   • Typography: justified body + 1em first-line indent (set on `#set par`
+//     in the --include-before-body file, see mirrorstone). This header adds
+//     the suppression rules so the indent does NOT apply inside list items,
+//     table cells, blockquote bodies, or code blocks; code blocks also
+//     re-disable justification to preserve monospace alignment.
+//   • Spacing: nested-list inter-item gap pinned to the body leading (0.95em)
+//     so items inside callouts are as tight as top-level ones; sticky headings
+//     avoid a widow heading at a page bottom; heading→list/quote breathing
+//     comes from the heading block's own `below:`.
+//
+// Design targets (sampled from Obsidian PDF export):
+//   accent blue  #2F80F1  — H3/H4, links, wiki-links
+//   bold pink    #FF82B2  — strong (**text**)
+//   bq border    #5C96E8  — blockquote left border
+//   bq bg        #f6f9ff  — blockquote tint
+//
+// Page geometry (margins, page numbering) is overridden via the
+// `--include-before-body` file in mirrorstone — it must run inside conf()'s
+// body scope to win over pandoc's hardcoded `margin: (x: 1.25in, y: 1.25in)`.
+// Do NOT put `#set page(...)` in this header file; it will be shadowed.
+
+// Inline-code chip: paths longer than this get ZWSP break opportunities
+// injected at `_`, `/`, `.`, `,`, `{` so they wrap inside narrow table
+// cells. Short snippets (≤ threshold) stay byte-exact for copy-paste.
+// Raise to keep more snippets byte-exact; lower to wrap more aggressively.
+#let _inline_code_break_threshold = 25
+
+#let _accent      = rgb("#2F80F1")
+#let _accent_soft = rgb("#93b4f5")
+#let _bold_pink   = rgb("#FF82B2")
+#let _bq_border   = rgb("#5C96E8")
+#let _bq_bg       = rgb("#f6f9ff")
+#let _ink         = rgb("#1a1a1a")
+#let _ink_dim     = rgb("#333")
+#let _rule_soft   = rgb("#ddd")
+#let _rule_hard   = rgb("#222")
+#let _tbl_line    = rgb("#d0d0d0")
+
+// Body text color. (Paragraph rhythm — leading/spacing — is set in the
+// --include-before-body file since pandoc's conf() overrides top-level
+// `set par` calls; same reason the page margin override lives there.)
+#set text(fill: _ink)
+
+// ── Obsidian callouts ──
+// Driven by obsidian.lua's BlockQuote handler, which converts `> [!type] Title`
+// + body into a filter-built `#callout("type", "Title")[ body ]`. Each type maps to an accent
+// color + a monochrome icon glyph (chosen to render under Pretendard's
+// fallback chain). The box uses a tinted background (accent lightened),
+// a colored left border, a colored icon+title header, and generous
+// padding — matching Obsidian's PDF export. Unknown types fall back to
+// the `note` style.
+#let _callout_styles = (
+  note:      (rgb("#448aff"), "✎"),
+  info:      (rgb("#448aff"), "ⓘ"),
+  todo:      (rgb("#448aff"), "◉"),
+  abstract:  (rgb("#00b8d4"), "❝"),
+  summary:   (rgb("#00b8d4"), "❝"),
+  tldr:      (rgb("#00b8d4"), "❝"),
+  tip:       (rgb("#00bfa5"), "★"),
+  hint:      (rgb("#00bfa5"), "★"),
+  important: (rgb("#00bfa5"), "★"),
+  success:   (rgb("#00c853"), "✓"),
+  check:     (rgb("#00c853"), "✓"),
+  done:      (rgb("#00c853"), "✓"),
+  question:  (rgb("#e6a700"), "？"),
+  help:      (rgb("#e6a700"), "？"),
+  faq:       (rgb("#e6a700"), "？"),
+  warning:   (rgb("#ff9100"), "⚠"),
+  caution:   (rgb("#ff9100"), "⚠"),
+  attention: (rgb("#ff9100"), "⚠"),
+  failure:   (rgb("#ff5252"), "✗"),
+  fail:      (rgb("#ff5252"), "✗"),
+  missing:   (rgb("#ff5252"), "✗"),
+  danger:    (rgb("#ff1744"), "‼"),
+  error:     (rgb("#ff1744"), "‼"),
+  bug:       (rgb("#f50057"), "✗"),
+  example:   (rgb("#7c4dff"), "≡"),
+  quote:     (rgb("#9e9e9e"), "❝"),
+  cite:      (rgb("#9e9e9e"), "❝"),
+)
+
+#let callout(ctype, title, body) = {
+  let (accent, icon) = _callout_styles.at(ctype, default: (rgb("#448aff"), "✎"))
+  // Callout body is upright (not italic) and not first-line-indented,
+  // matching Obsidian; suppress the global page-setup indent here.
+  set par(first-line-indent: 0pt)
+  block(
+    width: 100%,
+    fill: accent.lighten(89%),
+    stroke: (left: 3pt + accent),
+    radius: 4pt,
+    inset: (x: 1em, y: 0.8em),
+    above: 1em, below: 1em,
+  )[
+    #block(below: 0.85em,
+      text(font: ("Pretendard", "Apple SD Gothic Neo"), fill: accent, weight: 700, size: 10.5pt)[#icon~~#title])
+    #body
+  ]
+}
+
+// ── Headings ──
+// `sticky: true` on every heading block keeps the heading attached to the
+// following block — prevents a heading from being orphaned at the page
+// bottom with its content pushed to the next page. Headings use the same
+// `Pretendard` static family as body text — the static cut ships separate
+// 700/800/900 weight files that Typst registers individually, so the
+// heading weights below take effect (the variable Pretendard variants
+// would silently fall back to Regular).
+// Heading `below:` values are tuned so that heading→top-level-list has
+// a clearly visible gap (~1.5em) WITHOUT a list/enum show-rule wrapper
+// (the wrapper would also fire on nested lists and oversize them).
+#let _heading_font = (
+  "Pretendard", "Apple SD Gothic Neo", "Helvetica Neue",
+)
+
+#show heading.where(level: 1): it => {
+  set text(font: _heading_font, size: 20pt, weight: 800, fill: rgb("#111"))
+  block(above: 0pt, below: 1em, sticky: true)[
+    #it.body
+    #v(-0.15em)
+    #line(length: 100%, stroke: 2pt + _rule_hard)
+  ]
+}
+
+#show heading.where(level: 2): it => {
+  set text(font: _heading_font, size: 16pt, weight: 800, fill: rgb("#111"))
+  block(above: 1.6em, below: 1em, sticky: true)[
+    #it.body
+    #v(-0.1em)
+    #line(length: 100%, stroke: 0.75pt + _rule_soft)
+  ]
+}
+
+#show heading.where(level: 3): it => {
+  set text(font: _heading_font, size: 13pt, weight: 700, fill: _accent)
+  block(above: 1.4em, below: 1.2em, sticky: true, it.body)
+}
+
+#show heading.where(level: 4): it => {
+  set text(font: _heading_font, size: 11.5pt, weight: 700, fill: _accent)
+  block(above: 1.1em, below: 0.9em, sticky: true, it.body)
+}
+
+#show heading.where(level: 5): set text(font: _heading_font, size: 11pt, weight: 700, fill: rgb("#444"))
+#show heading.where(level: 6): set text(font: _heading_font, size: 10pt, weight: 700, fill: rgb("#666"))
+
+// ── Strong (bold) → Obsidian coral pink ──
+#show strong: it => text(weight: "bold", fill: _bold_pink, it.body)
+
+// ── Emphasis ──
+// Pretendard has no italic cut and Typst won't synthesize oblique, so emphasis
+// was rendering upright. Fall back to an italic-capable Latin family; Korean
+// stays Pretendard (upright, as Korean emphasis conventionally is).
+#show emph: it => text(font: ("Pretendard", "Times New Roman"), style: "italic", it.body)
+
+// ── Links (covers real links AND wiki-links after preprocessing) ──
+#show link: it => {
+  set text(fill: _accent)
+  underline(stroke: 0.5pt + _accent_soft, offset: 2pt, it)
+}
+
+// ── Code (inline + block) ──
+// Korean inside `backticks` must have a font fallback — SF Mono / JetBrains
+// Mono / Fira Code have no Hangul glyphs, so Typst falls back to a default
+// serif that renders Korean as boxes or unstyled text. Adding `Pretendard`
+// at the end keeps Korean legible inside code spans, in the same family as
+// body text.
+#let _codefont = (
+  "Menlo",
+  "Pretendard", "Apple SD Gothic Neo",
+)
+
+// Inline code chip.
+//   1) `highlight` (NOT `box`) so long inline code can break across lines —
+//      `box` is atomic and overflows narrow table cells.
+//   2) For inline code longer than 25 chars (typically file paths), inject
+//      U+200B (zero-width space) after each `_`, `/`, `.`, `,`, `{` so
+//      Typst's line-breaker has somewhere to break. Latin-monospace text
+//      has no native break opportunities at these chars; without ZWSPs
+//      `highlight` is still inseparable. Short identifiers (≤ 25 chars)
+//      stay ZWSP-free to preserve copy-paste byte fidelity for snippets
+//      like `null`, `pid`, `mfc_fail_safe_v1.py`. The 25-char threshold
+//      skips most identifiers but catches typical path overflows.
+#show raw.where(block: false): it => {
+  let body = it.text
+  if body.clusters().len() > _inline_code_break_threshold {
+    body = body.replace(regex("[_/.,{]"), m => m.text + "\u{200B}")
+  }
+  highlight(
+    fill: rgb("#f3f4f6"),
+    extent: 1.5pt,
+    radius: 3pt,
+    text(font: _codefont, size: 9.5pt, fill: rgb("#d6336c"), body),
+  )
+}
+
+// Code blocks must keep monospace alignment — re-disable the global
+// `justify: true` and `first-line-indent: 1em` from the page setup.
+#show raw.where(block: true): it => {
+  set par(justify: false, first-line-indent: 0pt)
+  block(
+    width: 100%,
+    fill: rgb("#1e1e2e"),
+    inset: 1em,
+    radius: 6pt,
+    text(font: _codefont, size: 9pt, fill: rgb("#cdd6f4"), it),
+  )
+}
+
+// ── Blockquote → Obsidian callout style ──
+// `above: 1em` ensures a visible gap when the previous block has no
+// `below:` of its own (typically a list or paragraph). A preceding
+// heading still dominates via its larger heading.below (≥1em for H3/H4),
+// so heading→quote spacing is driven by the heading, not this value —
+// which keeps that pairing tight relative to table→quote / list→quote.
+// Blockquote bodies are typically a single short paragraph; the global
+// first-line-indent would shift the visible left edge by 1em, breaking
+// the visual alignment with the colored left border. Suppress it.
+#show quote.where(block: true): it => {
+  set par(first-line-indent: 0pt)
+  block(
+    above: 1em,
+    below: 0.8em,
+    width: 100%,
+    fill: _bq_bg,
+    stroke: (left: 3pt + _bq_border),
+    inset: (x: 1em, y: 0.55em),
+    radius: 2pt,
+    text(fill: _ink_dim, style: "italic", it.body),
+  )
+}
+
+// ── Lists ──
+// No `#show list:` / `#show enum:` wrapper. A wrapper with a generous
+// `above:` correctly separates a top-level list from a preceding
+// heading, but it ALSO fires on nested lists — wrapping `- child` under
+// a `1. parent` item with the same generous gap, which looks wrong.
+// Heading→list breathing instead comes from heading.below; nested lists
+// keep Typst's default tight spacing with their parent item.
+//
+// Suppress the global first-line-indent on every list item — an indented
+// first line on a bulleted/numbered item shifts the text away from the
+// marker and looks broken. Justification stays on (Korean prose
+// convention); the marker is wide enough that justify doesn't deform
+// short list items.
+#show list.item: set par(first-line-indent: 0pt)
+#show enum.item: set par(first-line-indent: 0pt)
+
+// Pin list/enum block spacing to the body leading. A nested list (e.g.
+// sub-items under a `- 연사:` parent, common inside Obsidian callouts)
+// otherwise inherits block spacing of par.spacing (1em) between its
+// items, opening a visible gap that top-level items don't have. Setting
+// the list's block spacing to the body leading (0.95em) keeps nested
+// items as tight as top-level ones. This also governs the list's outer
+// gap, but 0.95em ≈ the previous 1em default so surrounding rhythm is
+// unchanged. (Heading→list breathing still comes from heading.below.)
+#show list: set block(spacing: 0.95em)
+#show enum: set block(spacing: 0.95em)
+
+// ── Horizontal rule (pandoc emits `#horizontalrule` — we define it) ──
+#let horizontalrule = block(above: 1.4em, below: 1.4em,
+  line(length: 100%, stroke: 0.5pt + _rule_soft))
+
+// ── Tables ──
+// Force equal-fraction columns so CJK headers don't collapse to 1-char-per-line.
+// Pandoc's typst writer emits #table(columns: N, ...) — we rewrite the columns
+// arg so all cells share width regardless of the pipe-table dash-count hints.
+// Wide CJK tables (e.g. the 8-column KIER bibliography) need a smaller cell
+// font + gridlines to wrap legibly within narrow columns; mirrorstone also
+// inserts zero-width spaces after digit-hyphens so patent numbers
+// (10-2012-0097335) break at hyphens.
+//
+// If pandoc ever emits `columns: auto` (or anything non-int / non-array),
+// we leave it untouched rather than collapsing to a single column.
+// Equal-fraction columns so wide CJK tables don't collapse. A `set` rule can't
+// override pandoc's explicit `columns:` arg, so we REBUILD the table element.
+// Recursion guard: once columns are all 1fr we pass through unchanged.
+#show table: it => {
+  let n = if type(it.columns) == int { it.columns } else if type(it.columns) == array { it.columns.len() } else { 0 }
+  let already = type(it.columns) == array and it.columns.len() > 0 and it.columns.all(c => c == 1fr)
+  if n == 0 or already {
+    it
+  } else {
+    table(columns: (1fr,) * n, align: it.align, ..it.children)
+  }
+}
+
+#set table(
+  stroke: 0.5pt + _tbl_line,
+  inset: (x: 0.55em, y: 0.5em),
+)
+
+#show table.cell: set text(size: 9pt)
+#show table.cell: set par(justify: false, leading: 0.55em, first-line-indent: 0pt)
+#show table.cell.where(y: 0): set text(weight: 700)
+
+// Tables are wrapped in `#figure(..., kind: table)` by pandoc. The figure
+// block has no default outer spacing, so a table directly abutting a
+// following blockquote or heading has zero visual gap. Give table figures
+// generous above/below spacing matching Obsidian's rhythm.
+#show figure.where(kind: table): set block(above: 1.2em, below: 1.2em)
+
+// ── Footnotes ──
+#show footnote.entry: set text(size: 9.5pt, fill: rgb("#555"))
+#show footnote.entry: set par(first-line-indent: 0pt)

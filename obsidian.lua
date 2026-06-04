@@ -1,0 +1,204 @@
+-- obsidian.lua — Mirrorstone v1.0 pandoc Lua filter (built on pandoc 3.9 / Lua 5.4).
+-- Operates on the parsed AST, replacing v1.15 text-preprocessor steps
+-- 1 (wikilinks), 1.5 (callouts), 4 (filename-H1), 5 (ZWSP), 6 (hard-break),
+-- and the math half of 1.7 (_SUPSUB). Filter-constructed RawBlock("typst",…)
+-- callouts bypass the disabled reader `raw_attribute`, so untrusted input
+-- cannot inject typst.
+
+-- ── Wikilinks: [[a]], [[#h]], [[a|disp]] → Link(disp, ".") ──
+-- pandoc splits piped/spaced wikilinks across Str/Space tokens, so we walk
+-- the inline run, join the [[…]] span's text, and rebuild.
+local function rewrite_wikilinks(inlines)
+  local out = pandoc.List({})
+  local i, n = 1, #inlines
+  while i <= n do
+    local el = inlines[i]
+    if el.t == "Str" and el.text:match("%[%[") then
+      local parts, j = { el.text }, i
+      if not el.text:match("%]%]") then
+        j = i + 1
+        while j <= n do
+          local e = inlines[j]
+          if e.t == "Str" then parts[#parts+1] = e.text
+          elseif e.t == "Space" or e.t == "SoftBreak" then parts[#parts+1] = " "
+          else break end
+          if e.t == "Str" and e.text:match("%]%]") then break end
+          j = j + 1
+        end
+      end
+      local seg = table.concat(parts)
+      -- Rescan the whole joined segment: emit every [[…]] as a Link, with the
+      -- literal text between matches preserved. Adjacent wikilinks (no spaces,
+      -- common in CJK prose) must each be rewritten, not just the first.
+      local pos, found_any = 1, false
+      while true do
+        local s, e2, inner = seg:find("%[%[([^%[%]\n]+)%]%]", pos)
+        if not inner then break end
+        found_any = true
+        local pre = seg:sub(pos, s - 1)
+        if #pre > 0 then out:insert(pandoc.Str(pre)) end
+        local disp
+        local bar = inner:find("|", 1, true)
+        if bar then disp = inner:sub(bar + 1) else disp = (inner:gsub("^#+", "")) end
+        out:insert(pandoc.Link(pandoc.Inlines({ pandoc.Str(disp) }), "."))
+        pos = e2 + 1
+      end
+      if found_any then
+        local tail = seg:sub(pos)
+        if #tail > 0 then out:insert(pandoc.Str(tail)) end
+        i = j + 1
+      else
+        out:insert(el); i = i + 1
+      end
+    else
+      out:insert(el); i = i + 1
+    end
+  end
+  return out
+end
+
+local wikilink_filter = { Inlines = rewrite_wikilinks }
+
+-- ── Math sup/sub gluing repair (pandoc typst-writer quirk, still needed 3.9) ──
+-- After a sup/sub argument on a grouped base, if the next non-space token is a
+-- letter or \command, pandoc drops the separating space and glues them
+-- (`^n \to` → `^narrow` → FATAL). Insert an empty group {} to force the space.
+local function repair_supsub(tex)
+  local out, i, n = {}, 1, #tex
+  while i <= n do
+    local c = tex:sub(i, i)
+    if c == "_" or c == "^" then
+      local nxt, arg, j = tex:sub(i + 1, i + 1), nil, nil
+      if nxt == "{" then
+        local depth, k = 0, i + 1
+        while k <= n do
+          local ch = tex:sub(k, k)
+          if ch == "{" then depth = depth + 1
+          elseif ch == "}" then depth = depth - 1; if depth == 0 then break end end
+          k = k + 1
+        end
+        arg, j = tex:sub(i + 1, k), k + 1
+      elseif nxt == "\\" then
+        local s2, e2 = tex:find("^\\%a+", i + 1)
+        if s2 then arg, j = tex:sub(s2, e2), e2 + 1 end
+      elseif nxt:match("%w") then
+        arg, j = nxt, i + 2
+      end
+      if arg then
+        local rest = tex:sub(j)
+        if rest:match("^%s*\\%a") or rest:match("^%s*%a") then
+          out[#out + 1] = c .. arg .. "{}"
+        else
+          out[#out + 1] = c .. arg
+        end
+        i = j
+      else
+        out[#out + 1] = c; i = i + 1
+      end
+    else
+      out[#out + 1] = c; i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
+-- ── ZWSP at digit-hyphen-digit, prose only ──
+local ZWSP = "\u{200B}"
+local function is_urlish(s)
+  return s:match("^%a[%w+.%-]*://") ~= nil
+      or s:match("^doi:") ~= nil or s:match("^mailto:") ~= nil
+end
+local zwsp_filter = {
+  traverse = "topdown",
+  -- halt descent so ZWSP never enters link text / code / math
+  Link = function(el) return el, false end,
+  Code = function(el) return el, false end,
+  Math = function(el)
+    local fixed = repair_supsub(el.text)
+    if fixed ~= el.text then el = pandoc.Math(el.mathtype, fixed) end
+    return el, false  -- still halt descent (math has no Str children to ZWSP)
+  end,
+  Str = function(el)
+    if is_urlish(el.text) then return nil end
+    local t = el.text:gsub("(%d)%-(%d)", function(a, b) return a .. "-" .. ZWSP .. b end)
+    if t ~= el.text then return pandoc.Str(t) end
+    return nil
+  end,
+}
+
+-- ── Obsidian callouts: > [!type] Title + body → trusted typst callout() ──
+local function esc_typ(s)
+  s = s:gsub("\\", "\\\\"); s = s:gsub('"', '\\"'); return s
+end
+
+-- replace SoftBreak with LineBreak in a block list, except inside list items
+-- (a List has no :walk; wrap in a Div and walk top-down so returning `false`
+-- from the list handlers halts descent into their items).
+local function hardbreak_blocks(blocks)
+  local div = pandoc.Div(blocks):walk({
+    traverse = "topdown",
+    BulletList = function(el) return el, false end,
+    OrderedList = function(el) return el, false end,
+    SoftBreak = function() return pandoc.LineBreak() end,
+  })
+  return div.content
+end
+
+local function callout_blockquote(bq)
+  local blocks = bq.content
+  if #blocks == 0 or blocks[1].t ~= "Para" then return nil end
+  local inl = blocks[1].content
+  if #inl == 0 or inl[1].t ~= "Str" then return nil end
+  local ctype = inl[1].text:match("^%[!(%w+)%][+-]?$")
+  if not ctype then return nil end
+  ctype = ctype:lower()
+
+  -- title = inlines after the marker up to the first line break
+  local title_inlines = pandoc.List({})
+  local k = 2
+  if inl[2] and inl[2].t == "Space" then k = 3 end
+  while inl[k] and inl[k].t ~= "SoftBreak" and inl[k].t ~= "LineBreak" do
+    title_inlines:insert(inl[k]); k = k + 1
+  end
+  local title = pandoc.utils.stringify(title_inlines)
+  if title == "" then title = ctype:sub(1,1):upper() .. ctype:sub(2) end
+
+  -- rebuild the body: remainder of the first Para after the title line, then the rest
+  local body = pandoc.List({})
+  local rest_first = pandoc.List({})
+  local j = k
+  if inl[j] and (inl[j].t == "SoftBreak" or inl[j].t == "LineBreak") then j = j + 1 end
+  while inl[j] do rest_first:insert(inl[j]); j = j + 1 end
+  if #rest_first > 0 then body:insert(pandoc.Para(rest_first)) end
+  for bi = 2, #blocks do body:insert(blocks[bi]) end
+  body = hardbreak_blocks(body)
+
+  local open = pandoc.RawBlock("typst",
+    '#callout("' .. ctype .. '", "' .. esc_typ(title) .. '")[')
+  local out = pandoc.List({ open })
+  out:extend(body)
+  out:insert(pandoc.RawBlock("typst", "]"))
+  return out
+end
+
+local callout_filter = { BlockQuote = callout_blockquote }
+
+-- ── Inject filename as H1 if the document doesn't start with one ──
+-- The filename is passed as a CUSTOM metadata key (mirrorstonefile), NOT `title`:
+-- pandoc's standalone typst template renders `title` as a document title block
+-- (a near-empty title page), which we don't want. A custom key is invisible to
+-- the template but still readable here.
+local h1_filter = {
+  Pandoc = function(doc)
+    local first = doc.blocks[1]
+    if not (first and first.t == "Header" and first.level == 1) then
+      local title = doc.meta.mirrorstonefile and pandoc.utils.stringify(doc.meta.mirrorstonefile) or ""
+      if title ~= "" then
+        doc.blocks:insert(1, pandoc.Header(1, { pandoc.Str(title) }))
+      end
+    end
+    return doc
+  end,
+}
+
+return { callout_filter, wikilink_filter, zwsp_filter, h1_filter }

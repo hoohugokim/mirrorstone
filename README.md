@@ -99,7 +99,24 @@ fc-cache -f
 fc-list | grep -i pretendard                       # should print matches
 ```
 
+On Linux, also `sudo apt install fonts-noto-cjk` — it provides the Noto CJK
+family the stylesheet falls back to for Korean text when Pretendard is absent.
+
+The macOS Automator Quick Action is macOS-only; everything else is cross-platform.
+
 ## Install
+
+### Quick install (macOS + Linux)
+
+```bash
+./install.sh
+```
+
+Copies the runtime to `~/.local/share/mirrorstone/` and symlinks the CLI into
+`~/.local/bin/`. Re-run after `git pull` to update; if `~/.local/bin` isn't on
+your `PATH`, the script prints the line to add.
+
+### Manual install
 
 Copy the three files into `~/.local/share/mirrorstone/`:
 
@@ -140,6 +157,7 @@ single summary notification is shown at the end. `mirrorstone --help` /
 | `MIRRORSTONE_INSTALL_DIR` | Where `md-pretty.typ` + `obsidian.lua` live (default `~/.local/share/mirrorstone`). |
 | `MIRRORSTONE_LOG` | Log file path (default `$TMPDIR/mirrorstone_debug.log`). |
 | `MIRRORSTONE_SKIP_FONT_CHECK` | Skip the warn-only Pretendard font check. |
+| `MIRRORSTONE_FONT` | Primary document font across body, headings, and callouts (default `Pretendard`). Must be visible to typst; CJK/Korean falls back automatically. E.g. `MIRRORSTONE_FONT="EB Garamond" mirrorstone notes.md`. |
 
 (`MIRRORSTONE_PAGESETUP` / `MIRRORSTONE_WORKER_LOG` are internal contracts for
 the parallel `--convert-one` worker mode and are set automatically.)

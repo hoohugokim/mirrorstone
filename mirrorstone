@@ -21,9 +21,10 @@ HEADER_PATH="$INSTALL_DIR/md-pretty.typ"
 FILTER_PATH="$INSTALL_DIR/obsidian.lua"
 TMP_BASE="${TMPDIR:-/tmp}"
 LOGFILE="${MIRRORSTONE_LOG:-${TMP_BASE%/}/mirrorstone_debug.log}"
-# Primary document font (default Pretendard); threaded to the stylesheet via
-# `typst compile --input`. Computed before the worker branch so --convert-one
-# workers inherit the same value from the environment.
+# Primary document font (default Pretendard), threaded to the stylesheet via
+# `typst compile --input`. Each --convert-one worker re-derives this from
+# MIRRORSTONE_FONT in its own environment, so a custom font reaches workers only
+# when the caller EXPORTS it (the usual `MIRRORSTONE_FONT=… mirrorstone …` form).
 FONT="${MIRRORSTONE_FONT:-Pretendard}"
 
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
@@ -107,31 +108,37 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   output="$dir/${base}.pdf"
   tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
   prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
-  local rc=0 tmptyp
+  local rc=0 tmptyp tmpout
   tmptyp="$(mktemp "$dir/.mirrorstone.XXXXXX")" || { rm -f "$tmpfile"; echo "FAILED (mktemp typ): $f"; return 1; }
+  tmpout="$(mktemp "$dir/.mirrorstone-out.XXXXXX")" || { rm -f "$tmpfile" "$tmptyp"; echo "FAILED (mktemp out): $f"; return 1; }
   # Step 1: Markdown → typst SOURCE, written to a hidden dot-file in the doc dir
   # (so relative `#image(...)` resolves). No --pdf-engine: we compile in step 2,
   # which keeps pandoc's `./toPdfViaTempFile*` scratch out of the user's folder.
-  pandoc "$tmpfile" -t typst --standalone \
+  # The font is deliberately NOT passed to pandoc (-V mainfont): pandoc would
+  # interpolate it VERBATIM into typst source (a `"` breaks the render and is an
+  # injection vector). It travels only via `typst --input` below, where typst
+  # exposes it as a sys.inputs STRING that can never become code.
+  run_timeout 60 pandoc "$tmpfile" -t typst --standalone \
       --lua-filter="$FILTER_PATH" \
       --include-in-header="$HEADER_PATH" \
       --include-before-body="$pagesetup" \
       -M mirrorstonefile="$base" \
-      -V mainfont="$FONT" -V fontsize="11pt" -V papersize="a4" \
+      -V fontsize="11pt" -V papersize="a4" \
       --from="$PANDOC_FROM" -o "$tmptyp" || rc=$?
-  # Step 2: compile to the FINAL pdf directly. --root scopes typst to the doc dir
-  # (previously implicit via CWD); the render timeout wraps the slow step.
+  # Step 2: compile to a hidden temp, then promote on success. --root scopes typst
+  # to the doc dir (previously implicit via CWD). Compiling to $tmpout (not the
+  # live $output) means a failed or timed-out render never truncates or deletes
+  # the user's previous good PDF, and no partial PDF is ever visible.
   if (( rc == 0 )); then
-    run_timeout 120 typst compile --root "$dir" \
+    run_timeout 120 typst compile --root "$dir" --format pdf \
       --input mirrorstone-font="$FONT" \
-      "$tmptyp" "$output" || rc=$?
+      "$tmptyp" "$tmpout" || rc=$?
   fi
   rm -f "$tmpfile" "$tmptyp"
-  # Require a non-empty PDF even when rc==0: belt-and-suspenders against any
-  # rc==0-with-no-file path (e.g. a future timeout regression).
-  if (( rc == 0 )) && [[ -s "$output" ]]; then
+  if (( rc == 0 )) && [[ -s "$tmpout" ]]; then
+    mv -f "$tmpout" "$output"
     echo "SUCCESS: $output ($(du -h "$output" | cut -f1))"; return 0
-  else rm -f "$output" 2>/dev/null; echo "FAILED (exit $rc): $f"; return 1; fi
+  else rm -f "$tmpout" 2>/dev/null; echo "FAILED (exit $rc): $f"; return 1; fi
 }
 
 # ── worker mode (used by the parallel fan-out in Task 12) ──

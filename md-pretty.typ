@@ -181,7 +181,7 @@
 // Pretendard has no italic cut and Typst won't synthesize oblique, so emphasis
 // was rendering upright. Fall back to an italic-capable Latin family; Korean
 // stays Pretendard (upright, as Korean emphasis conventionally is).
-#show emph: it => text(font: ("Pretendard", "Times New Roman", "Liberation Serif", "Noto Serif CJK KR"), style: "italic", it.body)
+#show emph: it => text(font: (_primary, "Pretendard", "Times New Roman", "Liberation Serif", "Noto Serif CJK KR"), style: "italic", it.body)
 
 // ── Links (covers real links AND wiki-links after preprocessing) ──
 #show link: it => {

@@ -21,7 +21,7 @@ echo "  installed: $BIN_DIR/mirrorstone -> $DATA_DIR/mirrorstone"
 # PATH check (warn only — never edit rc files).
 case ":$PATH:" in
   *":$BIN_DIR:"*) : ;;
-  *) rc="$HOME/.zshrc"; [ -n "${BASH_VERSION:-}" ] && rc="$HOME/.bashrc"
+  *) case "${SHELL:-}" in *zsh) rc="$HOME/.zshrc";; *bash) rc="$HOME/.bashrc";; *) rc="$HOME/.profile";; esac
      echo "  NOTE: $BIN_DIR is not on your PATH. Add this to $rc:"
      echo "        export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
 esac

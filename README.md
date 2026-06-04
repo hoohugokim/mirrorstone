@@ -205,8 +205,8 @@ often via a Finder Quick Action whose working directory was `$HOME`.
 - **Typst root scoped to the document's directory** — pandoc runs with its CWD
   set to the input file's own dir (all other paths absolute), so a note's own
   relative `#image` resolves but the home tree is unreachable.
-- **Render timeout** — each conversion is wrapped in a portable perl-alarm
-  timeout (120s).
+- **Render timeout** — each conversion step (the pandoc pass, then the typst
+  render) is wrapped in a portable perl-alarm timeout.
 - **Randomized temp files** — `mktemp` trailing-`X` templates with a `|| die`
   guard (also enabling safe parallel workers).
 

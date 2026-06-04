@@ -21,6 +21,10 @@ HEADER_PATH="$INSTALL_DIR/md-pretty.typ"
 FILTER_PATH="$INSTALL_DIR/obsidian.lua"
 TMP_BASE="${TMPDIR:-/tmp}"
 LOGFILE="${MIRRORSTONE_LOG:-${TMP_BASE%/}/mirrorstone_debug.log}"
+# Primary document font (default Pretendard); threaded to the stylesheet via
+# `typst compile --input`. Computed before the worker branch so --convert-one
+# workers inherit the same value from the environment.
+FONT="${MIRRORSTONE_FONT:-Pretendard}"
 
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
 PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline-citations-raw_attribute"
@@ -113,12 +117,14 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
       --include-in-header="$HEADER_PATH" \
       --include-before-body="$pagesetup" \
       -M mirrorstonefile="$base" \
-      -V mainfont="Pretendard" -V fontsize="11pt" -V papersize="a4" \
+      -V mainfont="$FONT" -V fontsize="11pt" -V papersize="a4" \
       --from="$PANDOC_FROM" -o "$tmptyp" || rc=$?
   # Step 2: compile to the FINAL pdf directly. --root scopes typst to the doc dir
   # (previously implicit via CWD); the render timeout wraps the slow step.
   if (( rc == 0 )); then
-    run_timeout 120 typst compile --root "$dir" "$tmptyp" "$output" || rc=$?
+    run_timeout 120 typst compile --root "$dir" \
+      --input mirrorstone-font="$FONT" \
+      "$tmptyp" "$output" || rc=$?
   fi
   rm -f "$tmpfile" "$tmptyp"
   # Require a non-empty PDF even when rc==0: belt-and-suspenders against any
@@ -172,6 +178,7 @@ trap 'rm -f "$pagesetup"' EXIT INT TERM
 cat > "$pagesetup" <<'TYPST'
 #set page(margin: (top: 18mm, bottom: 16mm, left: 18mm, right: 18mm), numbering: none)
 #set par(leading: 0.95em, spacing: 1em, justify: true, first-line-indent: 1em)
+#set text(font: _textstack)
 TYPST
 
 # Core count: nproc (Linux/coreutils) → sysctl (macOS) → getconf (POSIX) → 4.

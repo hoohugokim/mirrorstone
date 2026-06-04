@@ -48,6 +48,15 @@
 // Raise to keep more snippets byte-exact; lower to wrap more aggressively.
 #let _inline_code_break_threshold = 25
 
+// ── Configurable primary font (MIRRORSTONE_FONT) ──
+// Threaded in by the CLI via `typst compile --input mirrorstone-font=…`
+// (default Pretendard). `_primary` heads the text chain; the Pretendard + CJK +
+// Latin fallbacks behind it keep Korean/coverage intact even for a Latin-only
+// choice. Linux families (Noto/DejaVu) are inert on macOS — typst skips unknown
+// families — and the macOS families are inert on Linux, so one chain serves both.
+#let _primary = sys.inputs.at("mirrorstone-font", default: "Pretendard")
+#let _textstack = (_primary, "Pretendard", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Helvetica Neue", "DejaVu Sans")
+
 #let _accent      = rgb("#2F80F1")
 #let _accent_soft = rgb("#93b4f5")
 #let _bold_pink   = rgb("#FF82B2")
@@ -116,7 +125,7 @@
     above: 1em, below: 1em,
   )[
     #block(below: 0.85em,
-      text(font: ("Pretendard", "Apple SD Gothic Neo"), fill: accent, weight: 700, size: 10.5pt)[#icon~~#title])
+      text(font: _textstack, fill: accent, weight: 700, size: 10.5pt)[#icon~~#title])
     #body
   ]
 }
@@ -132,9 +141,7 @@
 // Heading `below:` values are tuned so that heading→top-level-list has
 // a clearly visible gap (~1.5em) WITHOUT a list/enum show-rule wrapper
 // (the wrapper would also fire on nested lists and oversize them).
-#let _heading_font = (
-  "Pretendard", "Apple SD Gothic Neo", "Helvetica Neue",
-)
+#let _heading_font = _textstack
 
 #show heading.where(level: 1): it => {
   set text(font: _heading_font, size: 20pt, weight: 800, fill: rgb("#111"))
@@ -174,7 +181,7 @@
 // Pretendard has no italic cut and Typst won't synthesize oblique, so emphasis
 // was rendering upright. Fall back to an italic-capable Latin family; Korean
 // stays Pretendard (upright, as Korean emphasis conventionally is).
-#show emph: it => text(font: ("Pretendard", "Times New Roman"), style: "italic", it.body)
+#show emph: it => text(font: ("Pretendard", "Times New Roman", "Liberation Serif", "Noto Serif CJK KR"), style: "italic", it.body)
 
 // ── Links (covers real links AND wiki-links after preprocessing) ──
 #show link: it => {
@@ -190,7 +197,7 @@
 // body text.
 #let _codefont = (
   "Menlo",
-  "Pretendard", "Apple SD Gothic Neo",
+  "Pretendard", "Apple SD Gothic Neo", "Noto Sans Mono CJK KR", "DejaVu Sans Mono",
 )
 
 // Inline code chip.

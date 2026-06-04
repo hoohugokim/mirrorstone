@@ -14,6 +14,7 @@ echo "  bin dir:  $BIN_DIR"
 
 mkdir -p "$DATA_DIR" "$BIN_DIR"
 cp "$SRC/mirrorstone" "$SRC/obsidian.lua" "$SRC/md-pretty.typ" "$DATA_DIR/"
+[ -f "$SRC/assets/mirrorstone.png" ] && cp "$SRC/assets/mirrorstone.png" "$DATA_DIR/"   # Linux notify-send icon
 chmod +x "$DATA_DIR/mirrorstone"
 ln -sf "$DATA_DIR/mirrorstone" "$BIN_DIR/mirrorstone"
 echo "  installed: $BIN_DIR/mirrorstone -> $DATA_DIR/mirrorstone"

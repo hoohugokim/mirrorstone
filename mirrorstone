@@ -39,7 +39,12 @@ notify() {  # injection-safe: positional argv to `on run argv` (carried from v1.
       osascript -e 'on run argv' -e '  display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' -- "$message" "$title" >/dev/null 2>&1 || true
     fi
   elif command -v notify-send >/dev/null; then
-    notify-send "$title" "$message" >/dev/null 2>&1 || true
+    # Linux: notify-send takes a custom icon directly (macOS osascript cannot).
+    if [[ -f "$INSTALL_DIR/mirrorstone.png" ]]; then
+      notify-send -i "$INSTALL_DIR/mirrorstone.png" "$title" "$message" >/dev/null 2>&1 || true
+    else
+      notify-send "$title" "$message" >/dev/null 2>&1 || true
+    fi
   fi
 }
 die() { echo "mirrorstone: $1" >&2; echo "FATAL: $1" >> "$LOGFILE" 2>/dev/null || true; notify "mirrorstone ✗" "$1" "Basso"; exit 1; }

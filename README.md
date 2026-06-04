@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/mirrorstone.png" width="120" alt="Mirrorstone">
+</p>
+
 # Mirrorstone
 
 **A faithful PDF mirror of your Obsidian-style Markdown.**

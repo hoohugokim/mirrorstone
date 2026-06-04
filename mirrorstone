@@ -103,22 +103,29 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   output="$dir/${base}.pdf"
   tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
   prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
-  local rc=0
-  # CWD = document dir so typst's root cannot reach the home tree; all paths absolute.
-  ( cd "$dir" && run_timeout 120 pandoc "$tmpfile" -o "$output" \
-      --pdf-engine=typst \
+  local rc=0 tmptyp
+  tmptyp="$(mktemp "$dir/.mirrorstone.XXXXXX")" || { rm -f "$tmpfile"; echo "FAILED (mktemp typ): $f"; return 1; }
+  # Step 1: Markdown → typst SOURCE, written to a hidden dot-file in the doc dir
+  # (so relative `#image(...)` resolves). No --pdf-engine: we compile in step 2,
+  # which keeps pandoc's `./toPdfViaTempFile*` scratch out of the user's folder.
+  pandoc "$tmpfile" -t typst --standalone \
       --lua-filter="$FILTER_PATH" \
       --include-in-header="$HEADER_PATH" \
       --include-before-body="$pagesetup" \
       -M mirrorstonefile="$base" \
       -V mainfont="Pretendard" -V fontsize="11pt" -V papersize="a4" \
-      --from="$PANDOC_FROM" --standalone ) || rc=$?
-  rm -f "$tmpfile"
+      --from="$PANDOC_FROM" -o "$tmptyp" || rc=$?
+  # Step 2: compile to the FINAL pdf directly. --root scopes typst to the doc dir
+  # (previously implicit via CWD); the render timeout wraps the slow step.
+  if (( rc == 0 )); then
+    run_timeout 120 typst compile --root "$dir" "$tmptyp" "$output" || rc=$?
+  fi
+  rm -f "$tmpfile" "$tmptyp"
   # Require a non-empty PDF even when rc==0: belt-and-suspenders against any
   # rc==0-with-no-file path (e.g. a future timeout regression).
   if (( rc == 0 )) && [[ -s "$output" ]]; then
     echo "SUCCESS: $output ($(du -h "$output" | cut -f1))"; return 0
-  else echo "FAILED (exit $rc): $f"; return 1; fi
+  else rm -f "$output" 2>/dev/null; echo "FAILED (exit $rc): $f"; return 1; fi
 }
 
 # ── worker mode (used by the parallel fan-out in Task 12) ──

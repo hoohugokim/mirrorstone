@@ -52,10 +52,28 @@
 // Threaded in by the CLI via `typst compile --input mirrorstone-font=…`
 // (default Pretendard). `_primary` heads the text chain; the Pretendard + CJK +
 // Latin fallbacks behind it keep Korean/coverage intact even for a Latin-only
-// choice. Linux families (Noto/DejaVu) are inert on macOS — typst skips unknown
-// families — and the macOS families are inert on Linux, so one chain serves both.
+// choice.
 #let _primary = sys.inputs.at("mirrorstone-font", default: "Pretendard")
-#let _textstack = (_primary, "Pretendard", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Helvetica Neue", "DejaVu Sans")
+
+// ── Platform-scoped fallbacks (mirrorstone-os) ──
+// The CLI passes the running OS (uname → "macos"/"linux"; "any" when unknown or
+// for a bare `typst compile`). `_on(mac, linux)` names ONLY the current platform's
+// fallback families, so Typst no longer warns about the OTHER platform's fonts —
+// which can never resolve here anyway. (Previously one chain listed both, which
+// always rendered correctly but emitted "unknown font family" noise per missing
+// family.) "any" keeps both, so the stylesheet still renders everywhere without
+// the CLI. A font genuinely missing on THIS platform still warns — the signal
+// worth keeping (e.g. a Latin-only MIRRORSTONE_FONT, or Pretendard not installed).
+#let _os = sys.inputs.at("mirrorstone-os", default: "any")
+#let _on(mac, linux) = if _os == "macos" { mac } else if _os == "linux" { linux } else { mac + linux }
+
+// CJK family first within each platform set so Korean resolves before the
+// Latin-only fallback. Pretendard (cross-platform, the bundled font) stays ahead
+// of both so it wins whenever installed.
+#let _textstack = (_primary, "Pretendard") + _on(
+  ("Apple SD Gothic Neo", "Helvetica Neue"),
+  ("Noto Sans CJK KR", "DejaVu Sans"),
+)
 
 #let _accent      = rgb("#2F80F1")
 #let _accent_soft = rgb("#93b4f5")
@@ -181,7 +199,7 @@
 // Pretendard has no italic cut and Typst won't synthesize oblique, so emphasis
 // was rendering upright. Fall back to an italic-capable Latin family; Korean
 // stays Pretendard (upright, as Korean emphasis conventionally is).
-#show emph: it => text(font: (_primary, "Pretendard", "Times New Roman", "Liberation Serif", "Noto Serif CJK KR"), style: "italic", it.body)
+#show emph: it => text(font: (_primary, "Pretendard") + _on(("Times New Roman",), ("Liberation Serif", "Noto Serif CJK KR")), style: "italic", it.body)
 
 // ── Links (covers real links AND wiki-links after preprocessing) ──
 #show link: it => {
@@ -194,10 +212,12 @@
 // Mono / Fira Code have no Hangul glyphs, so Typst falls back to a default
 // serif that renders Korean as boxes or unstyled text. Adding `Pretendard`
 // at the end keeps Korean legible inside code spans, in the same family as
-// body text.
-#let _codefont = (
-  "Menlo",
-  "Pretendard", "Apple SD Gothic Neo", "Noto Sans Mono CJK KR", "DejaVu Sans Mono",
+// body text. Mono family first per platform, then Pretendard + the platform's
+// mono-CJK family. Platform-scoped via `_on` for the same warning-suppression
+// reason as `_textstack` above.
+#let _codefont = _on(("Menlo",), ("DejaVu Sans Mono",)) + ("Pretendard",) + _on(
+  ("Apple SD Gothic Neo",),
+  ("Noto Sans Mono CJK KR",),
 )
 
 // Inline code chip.

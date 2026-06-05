@@ -2,15 +2,20 @@ SCRIPT="$ROOT/mirrorstone"; STYLE="$ROOT/md-pretty.typ"
 # wiring (deterministic, cross-platform)
 assert_contains     "$(cat "$SCRIPT")" 'MIRRORSTONE_FONT'   '89 fonts: script reads MIRRORSTONE_FONT'
 assert_contains     "$(cat "$SCRIPT")" 'mirrorstone-font='  '89 fonts: typst --input mirrorstone-font'
+assert_contains     "$(cat "$SCRIPT")" 'mirrorstone-os='    '89 fonts: typst --input mirrorstone-os (platform-scoped fallbacks)'
 assert_not_contains "$(cat "$SCRIPT")" 'mainfont='          '89 fonts: no -V mainfont (font flows only via safe --input)'
 assert_contains     "$(cat "$STYLE")"  'sys.inputs'         '89 fonts: stylesheet reads sys.inputs primary'
+assert_contains     "$(cat "$STYLE")"  'mirrorstone-os'     '89 fonts: stylesheet reads sys.inputs platform'
 assert_contains     "$(cat "$STYLE")"  'Noto Sans CJK KR'   '89 fonts: Linux CJK fallback in chains'
 assert_contains     "$(cat "$STYLE")"  'DejaVu Sans'        '89 fonts: Linux Latin fallback in chains'
 # behavioral (best-effort): capture fc-list ONCE (a `fc-list | grep -q` trips pipefail via SIGPIPE)
 fclist="$(fc-list 2>/dev/null || true)"
 probe=""
+# Match the fc-list family field with delimiters (`: Family:style` / `: Family,alias`),
+# NOT a bare substring — a loose match picks "Georgia" out of "Noto Sans Georgian"
+# (and similar), selecting a font that isn't actually installed.
 for f in "Georgia" "Times New Roman" "DejaVu Sans" "Helvetica"; do
-  case "$fclist" in *"$f"*) probe="$f"; break;; esac
+  case "$fclist" in *": $f:"*|*": $f,"*) probe="$f"; break;; esac
 done
 if [ -n "$probe" ] && command -v pdffonts >/dev/null && command -v pdftotext >/dev/null; then
   D="$(mktemp -d)"

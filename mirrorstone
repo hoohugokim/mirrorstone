@@ -26,6 +26,15 @@ LOGFILE="${MIRRORSTONE_LOG:-${TMP_BASE%/}/mirrorstone_debug.log}"
 # MIRRORSTONE_FONT in its own environment, so a custom font reaches workers only
 # when the caller EXPORTS it (the usual `MIRRORSTONE_FONT=… mirrorstone …` form).
 FONT="${MIRRORSTONE_FONT:-Pretendard}"
+# Running platform, threaded to the stylesheet via `typst --input mirrorstone-os`.
+# md-pretty.typ names only THIS platform's fallback fonts, so Typst no longer warns
+# about the other OS's families (which can never resolve here). "any" → name both
+# (matches a bare `typst compile`). Re-derived per worker, same as FONT above.
+case "$(uname -s 2>/dev/null || echo any)" in
+  Darwin) OS_NAME="macos" ;;
+  Linux)  OS_NAME="linux" ;;
+  *)      OS_NAME="any" ;;
+esac
 
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
 PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline-citations-raw_attribute"
@@ -137,6 +146,7 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   if (( rc == 0 )); then
     run_timeout 120 typst compile --root "$dir" --format pdf \
       --input mirrorstone-font="$FONT" \
+      --input mirrorstone-os="$OS_NAME" \
       "$tmptyp" "$tmpout" || rc=$?
   fi
   rm -f "$tmpfile" "$tmptyp"

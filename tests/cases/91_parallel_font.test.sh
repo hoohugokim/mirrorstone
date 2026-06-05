@@ -1,8 +1,10 @@
 # Parallel batch + custom font: each --convert-one worker must pick up the exported
 # MIRRORSTONE_FONT from its inherited environment.
 fclist="$(fc-list 2>/dev/null || true)"; probe=""
+# Delimited family match (see 89_fonts): a bare substring picks "Georgia" out of
+# "Noto Sans Georgian", selecting a font that isn't installed.
 for f in "Georgia" "Times New Roman" "DejaVu Sans" "Helvetica"; do
-  case "$fclist" in *"$f"*) probe="$f"; break;; esac
+  case "$fclist" in *": $f:"*|*": $f,"*) probe="$f"; break;; esac
 done
 if [ -n "$probe" ] && command -v pdffonts >/dev/null; then
   D="$(mktemp -d)"; printf '# A\n\nAlpha text.\n' > "$D/a.md"; printf '# B\n\nBeta text.\n' > "$D/b.md"

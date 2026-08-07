@@ -83,6 +83,10 @@ already present, pulled in as a CUPS dependency.
 Verify: `pandoc --version` (≥ 3.9) and `typst --version` (≥ 0.14). If `typst` is
 not found, `~/.cargo/bin` is missing from your `PATH`.
 
+`mirrorstone` also prepends `$HOME/.cargo/bin` to its own `PATH`, so it still
+finds `typst` when launched from a context that never sourced a login profile
+(cron, a systemd user unit, a file-manager action).
+
 ### Pretendard (both platforms)
 
 Download from [orioncactus/pretendard](https://github.com/orioncactus/pretendard).

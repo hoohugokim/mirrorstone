@@ -1,13 +1,19 @@
 #!/bin/bash
-# Mirrorstone v1.0.1 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
+# Mirrorstone v1.0.2 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
 # v1.0:   AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
 #         raw typst passthrough disabled; parallel; mktemp randomized.
 # v1.0.1: Linux support — core count via nproc (was macOS-only sysctl, which
 #         silently capped the fan-out at 4); Linux install docs; test-suite
 #         pdftotext guard now skips instead of failing.
+# v1.0.2: $HOME/.cargo/bin on the internal PATH, so a caller without a login
+#         profile (cron, systemd, file-manager actions) still finds typst.
 set -euo pipefail
-VERSION="1.0.1"
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+VERSION="1.0.2"
+# Prepend the usual per-user tool dirs so a caller that never sourced a login
+# profile (cron, systemd user units, desktop file managers) still finds the
+# toolchain: Homebrew on macOS, cargo's bin on Linux (where typst installs).
+# ${HOME:-} — set -u is already active, so a bare $HOME would abort if unset.
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.cargo/bin:$PATH"
 
 INSTALL_DIR="${MIRRORSTONE_INSTALL_DIR:-$HOME/.local/share/mirrorstone}"
 HEADER_PATH="$INSTALL_DIR/md-pretty.typ"

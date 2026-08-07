@@ -42,12 +42,57 @@ stack is just **pandoc + typst** — no `python3`.
 - **Pretendard** font — the primary body/heading family. Without it the output
   falls back to system fonts (a warning is printed; bold weights may be lost).
 - **perl** — pre-pandoc text pass + a portable alarm-based render timeout
-  (ships with macOS).
+  (preinstalled on macOS and on mainstream Linux distributions).
 - **poppler** (`pdftotext`) — optional, only for the full test-suite assertions.
+  `mirrorstone` itself never calls it; without it the PDF-text checks report as
+  skipped and the rest of the suite still runs.
+
+### macOS
 
 ```bash
 brew install pandoc typst poppler          # toolchain
-# Pretendard: https://github.com/orioncactus/pretendard (install the OTF/TTC)
+```
+
+### Linux (Debian / Ubuntu / Pop!_OS)
+
+Neither tool can come from `apt`: the archive's `pandoc` is **3.1.3** (older
+than the required 3.9+, and its bundled Lua would not run `obsidian.lua`), and
+`typst` is not packaged at all. Install both from upstream.
+
+**pandoc** — latest release `.deb` from
+[jgm/pandoc/releases/latest](https://github.com/jgm/pandoc/releases/latest):
+
+```bash
+PANDOC_VER=3.10.1                                  # check the link above for newer
+ARCH=amd64                                         # or arm64
+curl -LO "https://github.com/jgm/pandoc/releases/download/${PANDOC_VER}/pandoc-${PANDOC_VER}-1-${ARCH}.deb"
+sudo dpkg -i "pandoc-${PANDOC_VER}-1-${ARCH}.deb"
+```
+
+**typst** — via cargo. Rust is not installed by default, so start with rustup:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"                          # add to ~/.bashrc / ~/.config/fish/config.fish
+cargo install --locked typst-cli                   # 0.15.1; puts `typst` in ~/.cargo/bin
+```
+
+**poppler** (optional) — `sudo apt install poppler-utils`. It is usually
+already present, pulled in as a CUPS dependency.
+
+Verify: `pandoc --version` (≥ 3.9) and `typst --version` (≥ 0.14). If `typst` is
+not found, `~/.cargo/bin` is missing from your `PATH`.
+
+### Pretendard (both platforms)
+
+Download from [orioncactus/pretendard](https://github.com/orioncactus/pretendard).
+On macOS install the OTF/TTC via Font Book; on Linux:
+
+```bash
+mkdir -p ~/.local/share/fonts
+unzip -j Pretendard-*.zip 'public/static/*.otf' -d ~/.local/share/fonts/
+fc-cache -f
+fc-list | grep -i pretendard                       # should print matches
 ```
 
 ## Install
@@ -79,7 +124,8 @@ mirrorstone file1.md [file2.md ...]
 Each input produces `<stem>.pdf` next to the source file (any extension is
 stripped, not just `.md`). Accepted inputs: `.md`, `.markdown`, `.mdown`,
 `.txt`; anything else is skipped (with a notification + log entry) and the batch
-exits non-zero. Multiple files convert **in parallel** (bounded at `hw.ncpu`); a
+exits non-zero. Multiple files convert **in parallel** (bounded at the core
+count — `nproc` on Linux, `hw.ncpu` on macOS, falling back to 4); a
 single summary notification is shown at the end. `mirrorstone --help` /
 `--version` print the version.
 

@@ -1,9 +1,12 @@
 #!/bin/bash
-# Mirrorstone v1.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
-# v1.0: AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
-#       raw typst passthrough disabled; parallel; mktemp randomized.
+# Mirrorstone v1.0.1 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
+# v1.0:   AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
+#         raw typst passthrough disabled; parallel; mktemp randomized.
+# v1.0.1: Linux support — core count via nproc (was macOS-only sysctl, which
+#         silently capped the fan-out at 4); Linux install docs; test-suite
+#         pdftotext guard now skips instead of failing.
 set -euo pipefail
-VERSION="1.0"
+VERSION="1.0.1"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 INSTALL_DIR="${MIRRORSTONE_INSTALL_DIR:-$HOME/.local/share/mirrorstone}"
@@ -157,7 +160,9 @@ cat > "$pagesetup" <<'TYPST'
 #set par(leading: 0.95em, spacing: 1em, justify: true, first-line-indent: 1em)
 TYPST
 
-ncpu="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+# Core count: nproc (Linux/coreutils) → sysctl (macOS) → 4. Neither is a hard dep;
+# an unknown core count just means the default fan-out width.
+ncpu="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 export MIRRORSTONE_PAGESETUP="$pagesetup" MIRRORSTONE_INSTALL_DIR LOGFILE TMP_BASE
 worklog="$(mktemp "${TMP_BASE%/}/mirrorstone_wlog.XXXXXX")"
 trap 'rm -f "$pagesetup" "$worklog"' EXIT INT TERM

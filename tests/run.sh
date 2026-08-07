@@ -1,5 +1,5 @@
 #!/bin/bash
-# Mirrorstone v1.0 test runner. Golden-style assertions over pandoc native output
+# Mirrorstone v1.0.1 test runner. Golden-style assertions over pandoc native output
 # plus pdftotext e2e checks. Exit non-zero if any assertion fails.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

@@ -1,4 +1,4 @@
--- obsidian.lua — Mirrorstone v1.0 pandoc Lua filter (built on pandoc 3.9 / Lua 5.4).
+-- obsidian.lua — Mirrorstone's pandoc Lua filter (built on pandoc 3.9 / Lua 5.4).
 -- Operates on the parsed AST, replacing v1.15 text-preprocessor steps
 -- 1 (wikilinks), 1.5 (callouts), 4 (filename-H1), 5 (ZWSP), 6 (hard-break),
 -- and the math half of 1.7 (_SUPSUB). Filter-constructed RawBlock("typst",…)

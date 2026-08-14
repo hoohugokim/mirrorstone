@@ -42,7 +42,8 @@ stack is just **pandoc + typst** — no `python3`.
 
 - **pandoc** (3.9+) — its built-in Lua 5.4 runs `obsidian.lua`; no external
   filter process.
-- **typst** (0.14+) — PDF engine (`--pdf-engine=typst`).
+- **typst** (0.14+) — compiles the pandoc-emitted typst source to PDF
+  (`typst compile --root <doc dir>`; pandoc's `--pdf-engine` is not used).
 - **Pretendard** font — the primary body/heading family. Without it the output
   falls back to system fonts (a warning is printed; bold weights may be lost).
 - **perl** — pre-pandoc text pass + a portable alarm-based render timeout
@@ -122,11 +123,13 @@ your `PATH`, the script prints the line to add.
 
 ### Manual install
 
-Copy the three files into `~/.local/share/mirrorstone/`:
+Copy the runtime files into `~/.local/share/mirrorstone/` (the PNG is the
+Linux notification icon — optional on macOS, where notifications use the
+system default):
 
 ```bash
 mkdir -p ~/.local/share/mirrorstone
-cp mirrorstone obsidian.lua md-pretty.typ ~/.local/share/mirrorstone/
+cp mirrorstone obsidian.lua md-pretty.typ assets/mirrorstone.png ~/.local/share/mirrorstone/
 chmod +x ~/.local/share/mirrorstone/mirrorstone
 ```
 
@@ -207,8 +210,8 @@ often via a Finder Quick Action whose working directory was `$HOME`.
   raw typst node — untrusted input cannot inject typst. Mirrorstone's own
   callouts are unaffected: they are `RawBlock("typst", …)` nodes *constructed by
   the filter after parsing*, which bypass the disabled reader extension.
-- **Typst root scoped to the document's directory** — pandoc runs with its CWD
-  set to the input file's own dir (all other paths absolute), so a note's own
+- **Typst root scoped to the document's directory** — the compile step runs
+  `typst compile --root <doc dir>` (all other paths absolute), so a note's own
   relative `#image` resolves but the home tree is unreachable.
 - **Render timeout** — each conversion step (the pandoc pass, then the typst
   render) is wrapped in a portable perl-alarm timeout.

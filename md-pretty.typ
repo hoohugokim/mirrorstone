@@ -1,4 +1,4 @@
-// md-pretty.typ — Obsidian-style PDF styling for Mirrorstone v1.0
+// md-pretty.typ — Obsidian-style PDF styling for Mirrorstone
 // Injected via pandoc --include-in-header.
 //
 // The rich callouts below are driven by the pandoc Lua filter (obsidian.lua),

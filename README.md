@@ -150,7 +150,8 @@ Each input produces `<stem>.pdf` next to the source file (any extension is
 stripped, not just `.md`). Accepted inputs: `.md`, `.markdown`, `.mdown`,
 `.txt`; anything else is skipped (with a notification + log entry) and the batch
 exits non-zero. Multiple files convert **in parallel** (bounded at the core
-count — `nproc` on Linux, `hw.ncpu` on macOS, falling back to 4); a
+count — `nproc` on Linux, `hw.ncpu` on macOS, `getconf` as the POSIX
+fallback, else 4); a
 single summary notification is shown at the end. `mirrorstone --help` /
 `--version` print the version.
 

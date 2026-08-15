@@ -45,3 +45,22 @@ MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_QUIET=
 MIRRORSTONE_VAULT_ROOT="$D/vault" MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_QUIET=1 MIRRORSTONE_LOG="$D/l2" \
   "$ROOT/mirrorstone" "$D/vault/sub/doc.md" >/dev/null 2>&1
 [ -s "$D/vault/sub/doc.pdf" ] && ok '11 wl-ext: vault-relative image renders under VAULT_ROOT' || bad '11 wl-ext: VAULT_ROOT render' "no doc.pdf"
+
+# regressions from the v1.2.0 adversarial review:
+# (F13) an exported vault root must not break conversions OUTSIDE the vault
+printf '# T\n\nout [[note]] doc\n' > "$D/outside.md"
+MIRRORSTONE_VAULT_ROOT="$D/vault" MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_QUIET=1 MIRRORSTONE_LOG="$D/l3" \
+  "$ROOT/mirrorstone" "$D/outside.md" >/dev/null 2>&1
+[ -s "$D/outside.pdf" ] && ok '11 wl-ext: doc OUTSIDE the vault still renders (root falls back)' || bad '11 wl-ext: outside-vault render' "no outside.pdf"
+# (F7) a standalone embed must not print an implicit-figure caption
+printf '# T\n\n![[../pixel.png]]\n' > "$D/vault/sub/fig.md"
+MIRRORSTONE_VAULT_ROOT="$D/vault" MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_QUIET=1 MIRRORSTONE_LOG="$D/l4" \
+  "$ROOT/mirrorstone" "$D/vault/sub/fig.md" >/dev/null 2>&1
+if [ -s "$D/vault/sub/fig.pdf" ] && command -v pdftotext >/dev/null; then
+  case "$(pdftotext "$D/vault/sub/fig.pdf" - 2>/dev/null)" in
+    *Figure*) bad '11 wl-ext: standalone embed has no figure caption' 'found "Figure"';;
+    *) ok '11 wl-ext: standalone embed has no figure caption';;
+  esac
+else
+  ok '11 wl-ext: standalone embed caption check (degraded: no pdftotext)'
+fi

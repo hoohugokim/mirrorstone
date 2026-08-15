@@ -47,3 +47,24 @@ assert_contains "$pp" 'kept' '23 comments: %% inside a code fence is untouched'
 printf 'text\n\n%%%%\ntrailing unpaired\n' > "$D/u.md"
 pp="$("$ROOT/mirrorstone" --prepass "$D/u.md")"
 assert_contains "$pp" 'trailing unpaired' '23 comments: unpaired %% line eats nothing'
+
+# regressions from the v1.2.0 adversarial review:
+# (F2) comments CONTAINING non-Str inlines must strip in full — with
+# reader-level wikilinks, %%TODO: see [[X]]%% is the canonical Obsidian form
+out="$(native 'Note %%TODO: see [[Project X]] soon%% end.')"
+assert_not_contains "$out" 'Project' '23 comments: comment containing a wikilink fully stripped'
+assert_contains "$out" '"end."' '23 comments: text after a rich comment survives'
+out="$(native 'Note %%has *emph* in%% end2.')"
+assert_not_contains "$out" 'emph' '23 comments: comment containing emphasis fully stripped'
+out="$(native 'keep [[Real Link]] %%but not [[This One]]%% ok')"
+assert_contains "$out" 'Real' '23 comments: link before a comment survives'
+assert_not_contains "$out" 'This' '23 comments: link inside a comment stripped'
+# (F3) CRLF files: Windows-authored block comments must strip too
+printf 'before\r\n\r\n%%%%\r\nCRLF SECRET\r\n%%%%\r\n\r\nafter\r\n' > "$D/crlf.md"
+pp="$("$ROOT/mirrorstone" --prepass "$D/crlf.md")"
+assert_not_contains "$pp" 'CRLF SECRET' '23 comments: CRLF block comment removed'
+# (F4) a note OPENING with %%…%% must not become a pandoc title block
+out="$(native '%%private%% The real first sentence.
+
+Second para.')"
+assert_contains "$out" 'first' '23 comments: opening-comment line keeps its text'

@@ -51,3 +51,22 @@ assert_contains "$out" 'l.md:4:' '15 lint: human format is file:line:col'
 printf '# T\n\nclean body\n' > "$D/clean.md"
 out="$("$ROOT/mirrorstone" --lint --json "$D/clean.md")"
 [ -z "$out" ] && ok '15 lint: clean file yields no findings' || bad '15 lint: clean file' "$out"
+
+# regressions from the v1.2.0 adversarial review (F8/F9): stripped frontmatter
+# is skipped (its urls/--- lines are never rendered), and a setext underline
+# closes the paragraph above it.
+cat > "$D/fm.md" <<'LINTFM'
+---
+title: Test
+source: https://example.com/a
+---
+# First heading
+
+Setext Title
+============
+> quoted after a setext heading is fine
+LINTFM
+out="$("$ROOT/mirrorstone" --lint --json "$D/fm.md")"
+assert_not_contains "$out" 'heading-interrupt' '15 lint: heading after stripped frontmatter not flagged'
+assert_not_contains "$out" 'bare-url' '15 lint: frontmatter URL not flagged'
+assert_not_contains "$out" 'quote-interrupt' '15 lint: setext underline closes the paragraph'

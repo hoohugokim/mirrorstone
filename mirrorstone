@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mirrorstone v1.1.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
+# Mirrorstone v1.2.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
 # v1.0:   AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
 #         raw typst passthrough disabled; parallel; mktemp randomized.
 # v1.0.1: Linux support — core count via nproc (was macOS-only sysctl, which
@@ -11,8 +11,15 @@
 #         temps; a failed render keeps the prior PDF), MIRRORSTONE_FONT with
 #         platform-scoped fallback chains, install.sh, app/notification icon;
 #         test suite 45→87 assertions.
+# v1.2.0: Obsidian parity + editor groundwork — ==mark== highlights,
+#         %%comment%% stripping (comments used to PRINT — privacy), reader-
+#         level wikilinks + real ![[image]] embeds w/ |WxH sizing,
+#         MIRRORSTONE_VAULT_ROOT (opt-in root widening, only for docs inside
+#         the vault), dark code-block token theme (default light theme was
+#         unreadable on the dark block), --lint [--json], MIRRORSTONE_QUIET,
+#         -pandoc_title_block (a leading %-line silently ate text).
 set -euo pipefail
-VERSION="1.1.0"
+VERSION="1.2.0"
 # Prepend the usual per-user tool dirs so a caller that never sourced a login
 # profile (cron, systemd user units, desktop file managers) still finds the
 # toolchain: Homebrew on macOS, ~/.local/bin (install.sh's symlink target) and
@@ -41,7 +48,9 @@ case "$(uname -s 2>/dev/null || echo any)" in
 esac
 
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
-PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute"
+# -pandoc_title_block: without it a note OPENING with %%comment%% (or any
+# leading %-line) is parsed as a pandoc title block and silently swallowed.
+PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute-pandoc_title_block"
 
 notify() {  # injection-safe: positional argv to `on run argv` (carried from v1.12)
   # MIRRORSTONE_QUIET: single guard silences every branch — for callers (the
@@ -97,28 +106,42 @@ prepass() {  # prepass SRC DST
     if ($t =~ /\A---\r?\n(?=\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
       $t =~ s/\A---\r?\n.*?\r?\n---\r?\n//s;
     }
-    my @ls = split /\n/, $t, -1; my @o; my $fence = 0;
+    my @ls = split /\n/, $t, -1; my @o;
     # Block comments (v1.2.0): PAIRED lines that are exactly `%%` (outside code
     # fences) delimit an Obsidian block comment — delete them and everything
     # between, or they print into the PDF. An unpaired marker eats nothing
     # (Obsidian would hide the whole remainder of the note; too destructive
     # for a printer). Inline %%…%% pairs are handled later in the Lua filter.
-    my %cdel; my $cf = 0; my @copen;
+    # Fences are tracked by char AND length (a ~~~ line inside a ``` block is
+    # content, not a closer); ≤3 leading spaces per CommonMark, so 4-space
+    # indented code can never open a fence or a comment; \r? tolerates CRLF.
+    my %cdel; my @copen; my ($cfc, $cfl) = ("", 0);
     for my $i (0 .. $#ls) {
-      $cf = !$cf if $ls[$i] =~ /^[ \t]*(?:```|~~~)/;
-      next if $cf;
-      push @copen, $i if $ls[$i] =~ /^[ \t]*%%[ \t]*$/;
+      if ($ls[$i] =~ /^ {0,3}(`{3,}|~{3,})/) {
+        my ($c, $len) = (substr($1, 0, 1), length($1));
+        if ($cfc eq "") { $cfc = $c; $cfl = $len; }
+        elsif ($c eq $cfc && $len >= $cfl) { $cfc = ""; $cfl = 0; }
+        next;
+      }
+      next if $cfc ne "";
+      push @copen, $i if $ls[$i] =~ /^ {0,3}%%[ \t]*\r?$/;
     }
     while (@copen >= 2) {
       my $a = shift @copen; my $b = shift @copen;
       $cdel{$_} = 1 for $a .. $b;
     }
+    my ($fc, $fl) = ("", 0);
     for my $i (0 .. $#ls) {
       next if $cdel{$i};   # skip BEFORE fence tracking: hidden fences stay hidden
       my $l = $ls[$i];
-      $fence = !$fence if $l =~ /^[ \t]*(?:```|~~~)/;
       push @o, $l;
-      next if $fence;
+      if ($l =~ /^ {0,3}(`{3,}|~{3,})/) {
+        my ($c, $len) = (substr($1, 0, 1), length($1));
+        if ($fc eq "") { $fc = $c; $fl = $len; }
+        elsif ($c eq $fc && $len >= $fl) { $fc = ""; $fl = 0; }
+        next;
+      }
+      next if $fc ne "";
       if ($l =~ /^([ \t]*>)[ \t]*\[!\w+\][-+]?/) {
         my $pfx = $1;   # capture NOW — later no-group matches below clobber $1 to undef
         if ($i + 2 <= $#ls
@@ -143,6 +166,14 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   dir="$(cd "$(dirname -- "$f")" && pwd)"
   base="$(basename -- "$f")"; base="${base%.*}"
   output="$dir/${base}.pdf"
+  # MIRRORSTONE_VAULT_ROOT applies ONLY when the doc actually lives under the
+  # vault — an exported vault root must never break conversions elsewhere.
+  # Outside it, everything falls back to pre-v1.2.0 behavior: doc-dir render
+  # root AND neutralized link targets (the empty value reads as unset in Lua).
+  local eff_vault="" vr
+  if [[ -n "${MIRRORSTONE_VAULT_ROOT:-}" ]] && vr="$(cd "$MIRRORSTONE_VAULT_ROOT" 2>/dev/null && pwd)"; then
+    if [[ "$dir" == "$vr" || "$dir" == "$vr"/* ]]; then eff_vault="$vr"; fi
+  fi
   tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
   prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
   local rc=0 tmptyp tmpout
@@ -155,7 +186,7 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   # interpolate it VERBATIM into typst source (a `"` breaks the render and is an
   # injection vector). It travels only via `typst --input` below, where typst
   # exposes it as a sys.inputs STRING that can never become code.
-  run_timeout 60 pandoc "$tmpfile" -t typst --standalone \
+  run_timeout 60 env MIRRORSTONE_VAULT_ROOT="$eff_vault" pandoc "$tmpfile" -t typst --standalone \
       --lua-filter="$FILTER_PATH" \
       --include-in-header="$HEADER_PATH" \
       --include-before-body="$pagesetup" \
@@ -166,11 +197,11 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   # to the doc dir (previously implicit via CWD). Compiling to $tmpout (not the
   # live $output) means a failed or timed-out render never truncates or deletes
   # the user's previous good PDF, and no partial PDF is ever visible.
-  # MIRRORSTONE_VAULT_ROOT (opt-in, v1.2.0): widen typst's render root from the
-  # document's own dir to the vault, so vault-relative images/embeds resolve.
+  # eff_vault (opt-in via MIRRORSTONE_VAULT_ROOT, v1.2.0): widen typst's render
+  # root from the doc dir to the vault so vault-relative images/embeds resolve.
   # Deliberately NOT the default — it widens what a malicious note can #image().
   if (( rc == 0 )); then
-    run_timeout 120 typst compile --root "${MIRRORSTONE_VAULT_ROOT:-$dir}" --format pdf \
+    run_timeout 120 typst compile --root "${eff_vault:-$dir}" --format pdf \
       --input mirrorstone-font="$FONT" \
       --input mirrorstone-os="$OS_NAME" \
       "$tmptyp" "$tmpout" || rc=$?
@@ -212,22 +243,35 @@ lint() {  # lint FORMAT FILE
     my @ls = split /\n/, $t, -1;
     my @f;
     my $emit = sub { push @f, [@_] };
+    my $start = 0;
     if ($t =~ /\A---\r?\n/) {
-      unless ($t =~ /\A---\r?\n(?=\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
+      if ($t =~ /\A(---\r?\n(?=\S)(.*?)\r?\n---\r?\n)/s && index($2, ":") >= 0) {
+        # the prepass strips this block before rendering — skip it here too,
+        # or its urls/%%/--- lines yield findings on lines the PDF never sees
+        # (and the first heading after it would be flagged as an interrupt).
+        my $nl = () = $1 =~ /\n/g; $start = $nl;
+      } else {
         $emit->(1, 1, "frontmatter-kept", "hint", "frontmatter is NOT hidden here (opener must be directly followed by content and contain a colon) - it renders as a rule plus text");
       }
     }
-    my ($fence, $prev_para, $pct, $pct_ln) = (0, 0, 0, 0);
-    for my $i (0 .. $#ls) {
+    my ($prev_para, $pct, $pct_ln) = (0, 0, 0);
+    my ($fc, $fl) = ("", 0);   # fence char + length, matching the prepass rules
+    for my $i ($start .. $#ls) {
       my $l = $ls[$i]; my $ln = $i + 1;
-      if ($l =~ /^[ \t]*(?:```|~~~)[ \t]*(\w*)/) {
-        if (!$fence && $1 =~ /^(?:mermaid|dataview|dataviewjs|tasks|query)$/) {
-          $emit->($ln, 1, "plugin-block", "hint", "$1 block renders as a plain code box in the PDF");
-        }
-        $fence = !$fence; $prev_para = 0; next;
+      if ($l =~ /^ {0,3}(`{3,}|~{3,})[ \t]*(\w*)/) {
+        my ($ch, $len) = (substr($1, 0, 1), length($1));
+        if ($fc eq "") {
+          if ($2 =~ /^(?:mermaid|dataview|dataviewjs|tasks|query)$/) {
+            $emit->($ln, 1, "plugin-block", "hint", "$2 block renders as a plain code box in the PDF");
+          }
+          $fc = $ch; $fl = $len;
+        } elsif ($ch eq $fc && $len >= $fl) { $fc = ""; $fl = 0; }
+        $prev_para = 0; next;
       }
-      next if $fence;
+      next if $fc ne "";
       my $s = $l; $s =~ s/`[^`]*`/" " x length($&)/ge;   # blank code spans, keep columns
+      # a setext underline closes the paragraph above it (it IS a heading)
+      if ($prev_para && $s =~ /^ {0,3}(?:=+|-+)[ \t]*\r?$/) { $prev_para = 0; next; }
       if ($prev_para && $s =~ /^#{1,6}[ \t]/) {
         $emit->($ln, 1, "heading-interrupt", "warning", "a heading cannot interrupt a paragraph in the PDF - add a blank line above");
       } elsif ($prev_para && $s =~ /^[ \t]*>/) {
@@ -244,13 +288,13 @@ lint() {  # lint FORMAT FILE
       while ($s =~ /<(br|details|summary|u|mark|sub|sup|kbd|img|span|div|table)\b/gi) {
         $emit->($ln, $-[0] + 1, "raw-html", "warning", "raw HTML <" . lc($1) . "> is dropped by the PDF renderer (text may glue together)");
       }
-      while ($s =~ /(?<![\\^])\^([^ ^\n]{1,40})\^/g) {
+      while ($s =~ /(?<![\\^])\^([^ ^\n\[\]]{1,40})\^/g) {
         $emit->($ln, $-[0] + 1, "supsub-dialect", "hint", "renders as a superscript in the PDF (Obsidian shows ^...^ literally)");
       }
-      while ($s =~ /(?<![~\\])~([^ ~\n]{1,40})~(?!~)/g) {
+      while ($s =~ /(?<![~\\])~([^ ~\n\[\]]{1,40})~(?!~)/g) {
         $emit->($ln, $-[0] + 1, "supsub-dialect", "hint", "renders as a subscript in the PDF (Obsidian shows ~...~ literally)");
       }
-      if ($s =~ /(?<![(<"])\bhttps?:\/\//) {
+      if ($s !~ /^ {0,3}\[[^\]]+\]:/ && $s =~ /(?<![(<"])\bhttps?:\/\//) {
         $emit->($ln, $-[0] + 1, "bare-url", "hint", "bare URLs are not auto-linked in the PDF - wrap in <...> or [text](url)");
       }
       my $c = () = $s =~ /%%/g;
@@ -264,6 +308,7 @@ lint() {  # lint FORMAT FILE
       my ($ln, $col, $code, $sev, $msg) = @$x;
       if ($fmt eq "json") {
         $msg =~ s/(["\\])/\\$1/g;
+        $msg =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
         print "{\"line\":$ln,\"col\":$col,\"code\":\"$code\",\"severity\":\"$sev\",\"message\":\"$msg\"}\n";
       } else {
         print "$file:$ln:$col: $msg [$code]\n";
@@ -283,7 +328,11 @@ fi
 # ── main: parse options, check deps/template, build the page-setup include once,
 #    then fan the per-file work out to bounded-concurrency `--convert-one` workers ──
 case "${1:-}" in
-  -h|--help) echo "Mirrorstone $VERSION"; echo "Usage: $(basename "$0") <file.md> ..."; exit 0;;
+  -h|--help)
+    echo "Mirrorstone $VERSION"
+    echo "Usage: $(basename "$0") <file.md> ..."
+    echo "       $(basename "$0") --lint [--json] <file.md>"
+    exit 0;;
   -V|--version) echo "Mirrorstone $VERSION"; exit 0;;
 esac
 (( $# > 0 )) || { echo "Usage: $(basename "$0") <file.md> ..." >&2; exit 64; }

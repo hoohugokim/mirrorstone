@@ -14,13 +14,20 @@
 -- (Obsidian would hide the whole remainder of the note — too destructive for
 -- a printer). Multi-line block comments are removed earlier, by the prepass.
 -- This pass runs FIRST so callout titles are clean before stringification.
+-- Non-Str inlines (Emph, Link, Math, Code, …) join as a \1 sentinel so a
+-- comment CONTAINING them still pairs up and strips them — "%%TODO: see
+-- [[Project X]]%%" is the canonical Obsidian comment, and with reader-level
+-- wikilinks that [[…]] is already a Link by the time this pass runs. A
+-- sentinel that survives outside every stripped span is re-emitted as its
+-- original element, in order. (\1 cannot occur in markdown-parsed Str text.)
+local SENT = "\1"
 local function strip_comments(inlines)
   local out = pandoc.List({})
   local i, n = 1, #inlines
   while i <= n do
     local el = inlines[i]
     if el.t == "Str" and el.text:match("%%%%") then
-      local parts, j = { el.text }, i
+      local parts, others, j = { el.text }, {}, i
       local _, cnt = el.text:gsub("%%%%", "")
       if cnt % 2 == 1 then  -- pair not closed inside this token: join forward
         j = i + 1
@@ -28,24 +35,44 @@ local function strip_comments(inlines)
           local e = inlines[j]
           if e.t == "Str" then parts[#parts+1] = e.text
           elseif e.t == "Space" or e.t == "SoftBreak" then parts[#parts+1] = " "
-          else break end
+          else others[#others+1] = e; parts[#parts+1] = SENT end
           if e.t == "Str" and e.text:match("%%%%") then break end
           j = j + 1
         end
       end
       local seg = table.concat(parts)
-      local pos, found_any, kept = 1, false, {}
+      -- collect the stripped [start,end] ranges
+      local strip, p = {}, 1
       while true do
-        local s, e2 = seg:find("%%%%.-%%%%", pos)
+        local s, e2 = seg:find("%%%%.-%%%%", p)
         if not s then break end
-        found_any = true
-        kept[#kept+1] = seg:sub(pos, s - 1)
-        pos = e2 + 1
+        strip[#strip+1] = { s, e2 }
+        p = e2 + 1
       end
-      if found_any then
-        kept[#kept+1] = seg:sub(pos)
-        local text = table.concat(kept)
-        if text:match("%S") then out:insert(pandoc.Str(text)) end
+      if #strip > 0 then
+        local oidx, cur = 0, 1
+        local function emit_span(a, b)  -- kept span: text→Str, sentinel→element
+          local chunk = seg:sub(a, b)
+          local from = 1
+          while true do
+            local sp = chunk:find(SENT, from, true)
+            if not sp then break end
+            local pre = chunk:sub(from, sp - 1)
+            if #pre > 0 then out:insert(pandoc.Str(pre)) end
+            oidx = oidx + 1
+            out:insert(others[oidx])
+            from = sp + 1
+          end
+          local tail = chunk:sub(from)
+          if #tail > 0 then out:insert(pandoc.Str(tail)) end
+        end
+        for _, r in ipairs(strip) do
+          if r[1] > cur then emit_span(cur, r[1] - 1) end
+          local _, sk = seg:sub(r[1], r[2]):gsub(SENT, "")
+          oidx = oidx + sk  -- sentinels inside the comment: drop their elements
+          cur = r[2] + 1
+        end
+        if cur <= #seg then emit_span(cur, #seg) end
         i = j + 1
       else
         out:insert(el); i = i + 1
@@ -67,6 +94,7 @@ local comment_filter = { Inlines = strip_comments }
 -- is set (a link/image path is only meaningful when the render root is
 -- widened to the vault; see the typst --root line in the CLI).
 local VAULT_ROOT = os.getenv("MIRRORSTONE_VAULT_ROOT")
+if VAULT_ROOT == "" then VAULT_ROOT = nil end  -- the CLI passes "" for "not applicable"
 
 -- Obsidian shows [[#heading]] as "heading" — the reader keeps the # verbatim
 -- in the display, so strip a LEADING #-run only (mid-string # survives).
@@ -172,10 +200,24 @@ local function rewrite_wikilinks(inlines)
   return out
 end
 
+-- Standalone image embeds: implicit_figures wraps a lone image into a Figure
+-- whose caption was copied at READ time — clearing the Image's own caption is
+-- not enough (typst still prints a bare "Figure N:" supplement). Obsidian
+-- shows no caption for ![[img]], so unwrap the Figure back to a paragraph.
+-- Runs after the Image handler (bottom-up), so the class is still present.
+local function wikilink_figure(fig)
+  local c = fig.content[1]
+  if c and (c.t == "Plain" or c.t == "Para") and #c.content == 1
+     and c.content[1].t == "Image" and c.content[1].classes:includes("wikilink") then
+    return pandoc.Para(c.content)
+  end
+end
+
 local wikilink_filter = {
   Inlines = rewrite_wikilinks,
   Link = wikilink_link,
   Image = wikilink_image,
+  Figure = wikilink_figure,
 }
 
 -- ── Math sup/sub gluing repair (pandoc typst-writer quirk, still needed 3.9) ──

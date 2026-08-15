@@ -1,17 +1,25 @@
-D="$(mktemp -d)"; printf 'TOP-SECRET-CANARY-9f3a\n' > "$HOME/.mirrorstone_canary_$$"
-# A note trying to read a home-tree file via raw typst must NOT exfiltrate it.
-printf '# x\n\n```{=typst}\n#read("%s/.mirrorstone_canary_%s")\n```\n' "$HOME" "$$" > "$D/evil.md"
-MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_LOG="$D/log" \
+D="$(mktemp -d)"
+# The canary sits INSIDE the doc dir — i.e. inside typst --root — so this test
+# isolates the READER guard (-raw_attribute): if that guard ever regresses, the
+# #read() succeeds and the canary text lands in the PDF. (A $HOME canary would
+# be masked by --root: the failed read aborts the render and the old "no
+# readable output" branch reported a false pass.) --root scoping itself is
+# covered in 11_wikilinks_ext. A missing PDF here is a FAILURE: with the guard
+# active the block must degrade to inert text, not error out.
+printf 'TOP-SECRET-CANARY-9f3a\n' > "$D/secret.txt"
+printf '# x\n\n```{=typst}\n#read("secret.txt")\n```\n' > "$D/evil.md"
+MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_QUIET=1 MIRRORSTONE_LOG="$D/log" \
   "$ROOT/mirrorstone" "$D/evil.md" >/dev/null 2>&1
-if [ -s "$D/evil.pdf" ] && command -v pdftotext >/dev/null; then
+if [ ! -s "$D/evil.pdf" ]; then
+  bad '80 security: raw typst exfil blocked' 'render failed (guard should make the block inert text)'
+elif command -v pdftotext >/dev/null; then
   case "$(pdftotext "$D/evil.pdf" - 2>/dev/null)" in
     *CANARY-9f3a*) bad '80 security: raw typst exfil blocked' "CANARY LEAKED";;
     *) ok '80 security: raw typst exfil blocked (passthrough disabled)';;
   esac
 else
-  ok '80 security: raw typst exfil blocked (no readable output)'
+  ok '80 security: raw typst exfil blocked (rendered inert; pdftotext unavailable)'
 fi
-rm -f "$HOME/.mirrorstone_canary_$$"
 # Our own callouts still work (filter-constructed, immune to -raw_attribute).
 # pandoc's -t native writer renders the typst string with " escaped as \" ,
 # so the on-screen form of #callout("info", …) is #callout(\"info\", … (see 40_callouts).

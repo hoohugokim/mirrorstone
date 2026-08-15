@@ -8,7 +8,7 @@ if perl -0777 -e '
     open my $a, "<", $ARGV[0] or exit 2; local $/; my $t = <$a>;
     $t =~ s/\\/\\\\/g; $t =~ s/"/\\"/g;
     open my $b, "<", $ARGV[1] or exit 2; my $m = <$b>;
-    exit(index($m, $t) >= 0 ? 0 : 1);
+    exit(index($m, "bytes(\"" . $t . "\")") >= 0 ? 0 : 1);
   ' "$ROOT/assets/code-theme.tmTheme" "$ROOT/md-pretty.typ"; then
   ok '27 theme: md-pretty.typ embeds exactly assets/code-theme.tmTheme'
 else

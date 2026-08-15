@@ -41,9 +41,12 @@ case "$(uname -s 2>/dev/null || echo any)" in
 esac
 
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
-PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline-citations-raw_attribute"
+PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark-citations-raw_attribute"
 
 notify() {  # injection-safe: positional argv to `on run argv` (carried from v1.12)
+  # MIRRORSTONE_QUIET: single guard silences every branch — for callers (the
+  # VS Code extension) whose own progress UI would duplicate each toast.
+  [[ -n "${MIRRORSTONE_QUIET:-}" ]] && return 0
   local title="$1" message="$2" sound="${3:-}"
   if command -v osascript >/dev/null; then
     if [[ -n "$sound" ]]; then

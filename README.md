@@ -30,6 +30,7 @@ stack is just **pandoc + typst** — no `python3`.
 - **Wiki-links** — `[[note]]`, `[[#heading]]`, `[[note|display]]`.
 - **Math** — inline/display `$…$` / `$$…$$`, with a fix for a pandoc→typst
   sup/sub gluing bug.
+- **Highlights** — `==text==` renders as a highlighted span, as in Obsidian.
 - **CJK / Korean typography** — Pretendard body font, justified body with
   first-line indent, equal-width tables so wide CJK headers don't collapse,
   zero-width breaks so long patent numbers / DOIs wrap in narrow cells.
@@ -166,6 +167,7 @@ single summary notification is shown at the end. `mirrorstone --help` /
 | `MIRRORSTONE_LOG` | Log file path (default `$TMPDIR/mirrorstone_debug.log`). |
 | `MIRRORSTONE_SKIP_FONT_CHECK` | Skip the warn-only Pretendard font check. |
 | `MIRRORSTONE_FONT` | Primary document font across body, headings, and callouts (default `Pretendard`). Must be visible to typst; CJK/Korean falls back automatically. E.g. `MIRRORSTONE_FONT="EB Garamond" mirrorstone notes.md`. |
+| `MIRRORSTONE_QUIET` | Set to any non-empty value to suppress all OS notifications — for callers (editors, scripts) that surface progress themselves. |
 
 (`MIRRORSTONE_PAGESETUP` / `MIRRORSTONE_WORKER_LOG` are internal contracts for
 the parallel `--convert-one` worker mode and are set automatically.)

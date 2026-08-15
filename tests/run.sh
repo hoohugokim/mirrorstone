@@ -6,7 +6,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 FILTER="$ROOT/obsidian.lua"
 PASS=0; FAIL=0
-FROM='markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline-citations-raw_attribute'
+# Derived from the script itself — a hardcoded copy here drifted once already
+# (v1.0.x); extraction makes reader-extension changes a single-file edit.
+FROM="$(sed -n 's/^PANDOC_FROM="\(.*\)"$/\1/p' "$ROOT/mirrorstone")"
+[ -n "$FROM" ] || { echo "FATAL: could not extract PANDOC_FROM from $ROOT/mirrorstone" >&2; exit 1; }
 
 # native AST of a markdown string after the filter (filename meta fixed for determinism).
 # Use the custom mirrorstonefile key (NOT `title`, which the standalone template renders).

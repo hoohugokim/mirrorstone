@@ -244,6 +244,119 @@
   )
 }
 
+// v1.2.0: dark token theme for highlighted code. Typst applies its DEFAULT
+// LIGHT token theme whenever a fence carries a language, so tokens rendered
+// light-palette-on-dark against the #1e1e2e block below (several under WCAG
+// AA). Embedded as bytes(...) because a theme FILE in the install dir is
+// unreadable under `typst --root <docdir>`. SOURCE OF TRUTH:
+// assets/code-theme.tmTheme (minimal Catppuccin Mocha, MIT) — edit THAT and
+// re-embed; tests/cases/27_code_theme.test.sh fails if the copies drift.
+// Inline code is unaffected: markdown code spans carry no language, so the
+// theme never fires there and the #d6336c chip styling below still rules.
+#let _code_theme = bytes("<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<!--
+  Catppuccin Mocha, Mirrorstone-minimal cut.
+  Palette and scope mapping from https://github.com/catppuccin/bat (MIT,
+  Copyright (c) 2021 Catppuccin); reduced to the general-purpose scopes only —
+  the full upstream theme is ~66 KB of language-specific scopes that typst's
+  bundled grammars rarely emit. This file is the SOURCE OF TRUTH; a
+  string-escaped copy is embedded in md-pretty.typ as `theme: bytes(...)`
+  (typst cannot read a theme FILE from the install dir: `-\\-root` is scoped to
+  the document's directory). tests/cases/27_code_theme.test.sh asserts the two
+  copies never drift.
+-->
+<plist version=\"1.0\">
+<dict>
+  <key>name</key><string>Catppuccin Mocha (Mirrorstone minimal)</string>
+  <key>uuid</key><string>b3f7c9d1-52ee-4ec8-9f0a-5c1e2e0d6f4a</string>
+  <key>settings</key>
+  <array>
+    <dict>
+      <key>settings</key>
+      <dict>
+        <key>background</key><string>#1e1e2e</string>
+        <key>foreground</key><string>#cdd6f4</string>
+        <key>caret</key><string>#f5e0dc</string>
+        <key>selection</key><string>#9399b240</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Text and variables</string>
+      <key>scope</key><string>text, source, variable.other.readwrite, punctuation.definition.variable</string>
+      <key>settings</key><dict><key>foreground</key><string>#cdd6f4</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Punctuation</string>
+      <key>scope</key><string>punctuation</string>
+      <key>settings</key><dict><key>foreground</key><string>#9399b2</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Comments</string>
+      <key>scope</key><string>comment, punctuation.definition.comment</string>
+      <key>settings</key><dict><key>foreground</key><string>#9399b2</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Strings</string>
+      <key>scope</key><string>string, punctuation.definition.string</string>
+      <key>settings</key><dict><key>foreground</key><string>#a6e3a1</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Escape characters</string>
+      <key>scope</key><string>constant.character.escape</string>
+      <key>settings</key><dict><key>foreground</key><string>#f5c2e7</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Numbers and static constants</string>
+      <key>scope</key><string>constant.numeric, variable.other.constant, entity.name.constant, constant.language.boolean, constant.language.false, constant.language.true</string>
+      <key>settings</key><dict><key>foreground</key><string>#fab387</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Keywords and storage</string>
+      <key>scope</key><string>keyword, keyword.operator.word, keyword.operator.new, storage.type, storage.modifier, support.type.primitive, punctuation.definition.keyword</string>
+      <key>settings</key><dict><key>foreground</key><string>#cba6f7</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Operators and accessors</string>
+      <key>scope</key><string>keyword.operator, punctuation.accessor, punctuation.separator.key-value, punctuation.definition.tag</string>
+      <key>settings</key><dict><key>foreground</key><string>#94e2d5</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Functions</string>
+      <key>scope</key><string>entity.name.function, meta.function-call.method, support.function, variable.function</string>
+      <key>settings</key><dict><key>foreground</key><string>#89b4fa</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Types, classes, namespaces, attributes</string>
+      <key>scope</key><string>entity.name.class, entity.name.type, entity.name.struct, entity.name.enum, entity.name.namespace, entity.other.inherited-class, support.class, support.type, meta.type, entity.other.attribute-name</string>
+      <key>settings</key><dict><key>foreground</key><string>#f9e2af</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Function parameters</string>
+      <key>scope</key><string>variable.parameter, meta.function.parameters</string>
+      <key>settings</key><dict><key>foreground</key><string>#eba0ac</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Builtins and language constants</string>
+      <key>scope</key><string>constant.language, support.function.builtin, variable.language.this, variable.language.super</string>
+      <key>settings</key><dict><key>foreground</key><string>#f38ba8</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Markup tags</string>
+      <key>scope</key><string>entity.name.tag</string>
+      <key>settings</key><dict><key>foreground</key><string>#89b4fa</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Invalid</string>
+      <key>scope</key><string>invalid, invalid.illegal</string>
+      <key>settings</key><dict><key>foreground</key><string>#f38ba8</string></dict>
+    </dict>
+  </array>
+</dict>
+</plist>
+")
+#set raw(theme: _code_theme)
+
 // Code blocks must keep monospace alignment — re-disable the global
 // `justify: true` and `first-line-indent: 1em` from the page setup.
 #show raw.where(block: true): it => {

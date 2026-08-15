@@ -5,6 +5,60 @@
 -- callouts bypass the disabled reader `raw_attribute`, so untrusted input
 -- cannot inject typst.
 
+-- ── %%comments%%: Obsidian-hidden authoring notes — strip, never print ──
+-- (v1.2.0: before this, comments PRINTED into the PDF — a privacy leak.)
+-- Same Str-run join as the wikilink pass below (pandoc splits "%% note %%"
+-- across Str/Space tokens). Math/Code/Link elements never enter the join
+-- (they are not Str/Space/SoftBreak), so $50\%\%$ and `%%x%%` are
+-- structurally safe. Only PAIRED markers strip; an unpaired %% stays literal
+-- (Obsidian would hide the whole remainder of the note — too destructive for
+-- a printer). Multi-line block comments are removed earlier, by the prepass.
+-- This pass runs FIRST so callout titles are clean before stringification.
+local function strip_comments(inlines)
+  local out = pandoc.List({})
+  local i, n = 1, #inlines
+  while i <= n do
+    local el = inlines[i]
+    if el.t == "Str" and el.text:match("%%%%") then
+      local parts, j = { el.text }, i
+      local _, cnt = el.text:gsub("%%%%", "")
+      if cnt % 2 == 1 then  -- pair not closed inside this token: join forward
+        j = i + 1
+        while j <= n do
+          local e = inlines[j]
+          if e.t == "Str" then parts[#parts+1] = e.text
+          elseif e.t == "Space" or e.t == "SoftBreak" then parts[#parts+1] = " "
+          else break end
+          if e.t == "Str" and e.text:match("%%%%") then break end
+          j = j + 1
+        end
+      end
+      local seg = table.concat(parts)
+      local pos, found_any, kept = 1, false, {}
+      while true do
+        local s, e2 = seg:find("%%%%.-%%%%", pos)
+        if not s then break end
+        found_any = true
+        kept[#kept+1] = seg:sub(pos, s - 1)
+        pos = e2 + 1
+      end
+      if found_any then
+        kept[#kept+1] = seg:sub(pos)
+        local text = table.concat(kept)
+        if text:match("%S") then out:insert(pandoc.Str(text)) end
+        i = j + 1
+      else
+        out:insert(el); i = i + 1
+      end
+    else
+      out:insert(el); i = i + 1
+    end
+  end
+  return out
+end
+
+local comment_filter = { Inlines = strip_comments }
+
 -- ── Wikilinks: [[a]], [[#h]], [[a|disp]] → Link(disp, ".") ──
 -- pandoc splits piped/spaced wikilinks across Str/Space tokens, so we walk
 -- the inline run, join the [[…]] span's text, and rebuild.
@@ -201,4 +255,4 @@ local h1_filter = {
   end,
 }
 
-return { callout_filter, wikilink_filter, zwsp_filter, h1_filter }
+return { comment_filter, callout_filter, wikilink_filter, zwsp_filter, h1_filter }

@@ -98,7 +98,23 @@ prepass() {  # prepass SRC DST
       $t =~ s/\A---\r?\n.*?\r?\n---\r?\n//s;
     }
     my @ls = split /\n/, $t, -1; my @o; my $fence = 0;
+    # Block comments (v1.2.0): PAIRED lines that are exactly `%%` (outside code
+    # fences) delimit an Obsidian block comment — delete them and everything
+    # between, or they print into the PDF. An unpaired marker eats nothing
+    # (Obsidian would hide the whole remainder of the note; too destructive
+    # for a printer). Inline %%…%% pairs are handled later in the Lua filter.
+    my %cdel; my $cf = 0; my @copen;
     for my $i (0 .. $#ls) {
+      $cf = !$cf if $ls[$i] =~ /^[ \t]*(?:```|~~~)/;
+      next if $cf;
+      push @copen, $i if $ls[$i] =~ /^[ \t]*%%[ \t]*$/;
+    }
+    while (@copen >= 2) {
+      my $a = shift @copen; my $b = shift @copen;
+      $cdel{$_} = 1 for $a .. $b;
+    }
+    for my $i (0 .. $#ls) {
+      next if $cdel{$i};   # skip BEFORE fence tracking: hidden fences stay hidden
       my $l = $ls[$i];
       $fence = !$fence if $l =~ /^[ \t]*(?:```|~~~)/;
       push @o, $l;

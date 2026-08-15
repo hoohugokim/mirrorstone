@@ -27,7 +27,9 @@ stack is just **pandoc + typst** — no `python3`.
 - **Obsidian callouts** — `> [!type] Title` renders as a tinted, icon-bearing,
   accent-bordered box (note/tip/warning/question/…), including tables and lists
   inside a callout.
-- **Wiki-links** — `[[note]]`, `[[#heading]]`, `[[note|display]]`.
+- **Wiki-links & image embeds** — `[[note]]`, `[[#heading]]`, `[[note|display]]`;
+  `![[image.png]]` renders the image (with `![[image.png|300]]` sizing). Note
+  transclusion (`![[note]]`) is not rendered — it degrades to a link.
 - **Math** — inline/display `$…$` / `$$…$$`, with a fix for a pandoc→typst
   sup/sub gluing bug.
 - **Highlights** — `==text==` renders as a highlighted span, as in Obsidian.
@@ -168,6 +170,7 @@ single summary notification is shown at the end. `mirrorstone --help` /
 | `MIRRORSTONE_SKIP_FONT_CHECK` | Skip the warn-only Pretendard font check. |
 | `MIRRORSTONE_FONT` | Primary document font across body, headings, and callouts (default `Pretendard`). Must be visible to typst; CJK/Korean falls back automatically. E.g. `MIRRORSTONE_FONT="EB Garamond" mirrorstone notes.md`. |
 | `MIRRORSTONE_QUIET` | Set to any non-empty value to suppress all OS notifications — for callers (editors, scripts) that surface progress themselves. |
+| `MIRRORSTONE_VAULT_ROOT` | Opt-in: widen typst's render root from the document's directory to your vault, so vault-relative `![[images]]` resolve — and wikilink targets are kept instead of neutralized. Only set this for trees you trust (see Security). |
 
 (`MIRRORSTONE_PAGESETUP` / `MIRRORSTONE_WORKER_LOG` are internal contracts for
 the parallel `--convert-one` worker mode and are set automatically.)
@@ -214,7 +217,10 @@ often via a Finder Quick Action whose working directory was `$HOME`.
   the filter after parsing*, which bypass the disabled reader extension.
 - **Typst root scoped to the document's directory** — the compile step runs
   `typst compile --root <doc dir>` (all other paths absolute), so a note's own
-  relative `#image` resolves but the home tree is unreachable.
+  relative `#image` resolves but the home tree is unreachable. Setting
+  `MIRRORSTONE_VAULT_ROOT` widens that root to the vault you name — a
+  deliberate, opt-in trade: vault-relative embeds resolve, and any note in
+  that vault can now reference any file under it.
 - **Render timeout** — each conversion step (the pandoc pass, then the typst
   render) is wrapped in a portable perl-alarm timeout.
 - **Randomized temp files** — `mktemp` trailing-`X` templates with a `|| die`

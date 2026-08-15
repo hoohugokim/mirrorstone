@@ -41,7 +41,7 @@ case "$(uname -s 2>/dev/null || echo any)" in
 esac
 
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
-PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark-citations-raw_attribute"
+PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute"
 
 notify() {  # injection-safe: positional argv to `on run argv` (carried from v1.12)
   # MIRRORSTONE_QUIET: single guard silences every branch — for callers (the
@@ -166,8 +166,11 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   # to the doc dir (previously implicit via CWD). Compiling to $tmpout (not the
   # live $output) means a failed or timed-out render never truncates or deletes
   # the user's previous good PDF, and no partial PDF is ever visible.
+  # MIRRORSTONE_VAULT_ROOT (opt-in, v1.2.0): widen typst's render root from the
+  # document's own dir to the vault, so vault-relative images/embeds resolve.
+  # Deliberately NOT the default — it widens what a malicious note can #image().
   if (( rc == 0 )); then
-    run_timeout 120 typst compile --root "$dir" --format pdf \
+    run_timeout 120 typst compile --root "${MIRRORSTONE_VAULT_ROOT:-$dir}" --format pdf \
       --input mirrorstone-font="$FONT" \
       --input mirrorstone-os="$OS_NAME" \
       "$tmptyp" "$tmpout" || rc=$?

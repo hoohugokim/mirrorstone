@@ -59,9 +59,67 @@ end
 
 local comment_filter = { Inlines = strip_comments }
 
--- ── Wikilinks: [[a]], [[#h]], [[a|disp]] → Link(disp, ".") ──
--- pandoc splits piped/spaced wikilinks across Str/Space tokens, so we walk
--- the inline run, join the [[…]] span's text, and rebuild.
+-- ── Wikilinks (v1.2.0: reader-first) ──
+-- The `wikilinks_title_after_pipe` reader extension tokenizes [[target]],
+-- [[target|display]] and ![[embeds]] at parser level (code/math immune,
+-- CJK-adjacent runs free, class "wikilink", REAL target kept). Targets are
+-- neutralized to "." — the pre-v1.2.0 behavior — unless MIRRORSTONE_VAULT_ROOT
+-- is set (a link/image path is only meaningful when the render root is
+-- widened to the vault; see the typst --root line in the CLI).
+local VAULT_ROOT = os.getenv("MIRRORSTONE_VAULT_ROOT")
+
+-- Obsidian shows [[#heading]] as "heading" — the reader keeps the # verbatim
+-- in the display, so strip a LEADING #-run only (mid-string # survives).
+local function strip_display_hashes(content)
+  local first = content[1]
+  if first and first.t == "Str" then
+    local stripped = first.text:gsub("^#+", "")
+    if stripped ~= first.text then
+      if stripped == "" then content:remove(1) else content[1] = pandoc.Str(stripped) end
+    end
+  end
+  return content
+end
+
+local function wikilink_link(el)
+  if not el.classes:includes("wikilink") then return nil end
+  el.content = strip_display_hashes(el.content)
+  el.target = VAULT_ROOT and el.target or "."
+  return el
+end
+
+-- ![[…]] embeds: a real Image only for image-suffixed targets. Anything else
+-- (a note transclusion) degrades to the pre-v1.2.0 "!" + link form — handing
+-- typst a non-image path would fail the whole render.
+local IMG_EXT = {
+  png=true, jpg=true, jpeg=true, gif=true, svg=true, webp=true,
+  bmp=true, tif=true, tiff=true, avif=true, jxl=true,
+}
+local function wikilink_image(el)
+  if not el.classes:includes("wikilink") then return nil end
+  local ext = el.src:match("%.(%w+)$")
+  if ext and IMG_EXT[ext:lower()] then
+    -- Obsidian size syntax ![[img|300]] / ![[img|300x200]] arrives as the
+    -- display text. Convert to dimensions; a pipe-less embed's display equals
+    -- the src and is cleared (else implicit_figures prints it as a caption).
+    local alt = pandoc.utils.stringify(el.caption)
+    local w, h = alt:match("^(%d+)x(%d+)$")
+    if not w then w = alt:match("^(%d+)$") end
+    if w then
+      el.attributes.width = w .. "px"
+      if h then el.attributes.height = h .. "px" end
+    end
+    if w or alt == el.src then el.caption = pandoc.Inlines({}) end
+    return el
+  end
+  local link = pandoc.Link(strip_display_hashes(el.caption), VAULT_ROOT and el.src or ".")
+  link.classes = pandoc.List({ "wikilink" })
+  return pandoc.Inlines({ pandoc.Str("!"), link })
+end
+
+-- MOP-UP for the one form the reader misses: a wikilink spanning a soft line
+-- break. pandoc splits it across Str/Space/SoftBreak tokens, so we walk the
+-- inline run, join the [[…]] span's text, and rebuild.
 local function rewrite_wikilinks(inlines)
   local out = pandoc.List({})
   local i, n = 1, #inlines
@@ -91,10 +149,13 @@ local function rewrite_wikilinks(inlines)
         found_any = true
         local pre = seg:sub(pos, s - 1)
         if #pre > 0 then out:insert(pandoc.Str(pre)) end
-        local disp
+        local disp, target
         local bar = inner:find("|", 1, true)
-        if bar then disp = inner:sub(bar + 1) else disp = (inner:gsub("^#+", "")) end
-        out:insert(pandoc.Link(pandoc.Inlines({ pandoc.Str(disp) }), "."))
+        if bar then disp = inner:sub(bar + 1); target = inner:sub(1, bar - 1)
+        else disp = (inner:gsub("^#+", "")); target = inner end
+        local ln = pandoc.Link(pandoc.Inlines({ pandoc.Str(disp) }), VAULT_ROOT and target or ".")
+        ln.classes = pandoc.List({ "wikilink" })
+        out:insert(ln)
         pos = e2 + 1
       end
       if found_any then
@@ -111,7 +172,11 @@ local function rewrite_wikilinks(inlines)
   return out
 end
 
-local wikilink_filter = { Inlines = rewrite_wikilinks }
+local wikilink_filter = {
+  Inlines = rewrite_wikilinks,
+  Link = wikilink_link,
+  Image = wikilink_image,
+}
 
 -- ── Math sup/sub gluing repair (pandoc typst-writer quirk, still needed 3.9) ──
 -- After a sup/sub argument on a grouped base, if the next non-space token is a

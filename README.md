@@ -150,6 +150,8 @@ Scope it to `net.daringfireball.markdown` + `public.plain-text` (not
 
 ```bash
 mirrorstone file1.md [file2.md ...]
+mirrorstone --lint [--json] file.md    # list constructs that will read
+                                       # differently in the PDF than in Obsidian
 ```
 
 Each input produces `<stem>.pdf` next to the source file (any extension is

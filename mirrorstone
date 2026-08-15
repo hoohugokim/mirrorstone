@@ -199,6 +199,87 @@ if [[ "${1:-}" == "--prepass" ]]; then
   exit $?
 fi
 
+# ── lint mode (v1.2.0): report constructs whose PDF meaning differs from what
+#    Obsidian shows, as `file:line:col message [code]` or NDJSON. TEXT-level by
+#    design: pandoc's markdown reader has no sourcepos, and the editor
+#    extension consuming --json needs real positions. Advisory only — exit 0
+#    even with findings. ──
+lint() {  # lint FORMAT FILE
+  perl -CSD -e '
+    my ($fmt, $file) = @ARGV;
+    local $/; open my $fh, "<", $file or die "cannot read $file: $!\n";
+    my $t = <$fh>; $t =~ s/^\x{FEFF}//;
+    my @ls = split /\n/, $t, -1;
+    my @f;
+    my $emit = sub { push @f, [@_] };
+    if ($t =~ /\A---\r?\n/) {
+      unless ($t =~ /\A---\r?\n(?=\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
+        $emit->(1, 1, "frontmatter-kept", "hint", "frontmatter is NOT hidden here (opener must be directly followed by content and contain a colon) - it renders as a rule plus text");
+      }
+    }
+    my ($fence, $prev_para, $pct, $pct_ln) = (0, 0, 0, 0);
+    for my $i (0 .. $#ls) {
+      my $l = $ls[$i]; my $ln = $i + 1;
+      if ($l =~ /^[ \t]*(?:```|~~~)[ \t]*(\w*)/) {
+        if (!$fence && $1 =~ /^(?:mermaid|dataview|dataviewjs|tasks|query)$/) {
+          $emit->($ln, 1, "plugin-block", "hint", "$1 block renders as a plain code box in the PDF");
+        }
+        $fence = !$fence; $prev_para = 0; next;
+      }
+      next if $fence;
+      my $s = $l; $s =~ s/`[^`]*`/" " x length($&)/ge;   # blank code spans, keep columns
+      if ($prev_para && $s =~ /^#{1,6}[ \t]/) {
+        $emit->($ln, 1, "heading-interrupt", "warning", "a heading cannot interrupt a paragraph in the PDF - add a blank line above");
+      } elsif ($prev_para && $s =~ /^[ \t]*>/) {
+        $emit->($ln, 1, "quote-interrupt", "warning", "a blockquote cannot interrupt a paragraph in the PDF - add a blank line above");
+      }
+      if ($s =~ /^[ \t]*[-*+][ \t]+\[([^ xX\]])\]/) {
+        $emit->($ln, $-[1] + 1, "task-state-nonstandard", "warning", "task state [$1] stays literal text in the PDF - only [ ] and [x] render");
+      }
+      while ($s =~ /!\[\[([^]|\n]+)(?:\|[^]\n]*)?\]\]/g) {
+        unless ($1 =~ /\.(?:png|jpe?g|gif|svg|webp|bmp|tiff?|avif|jxl)$/i) {
+          $emit->($ln, $-[0] + 1, "embed-note", "hint", "note transclusion is not rendered - it degrades to a link");
+        }
+      }
+      while ($s =~ /<(br|details|summary|u|mark|sub|sup|kbd|img|span|div|table)\b/gi) {
+        $emit->($ln, $-[0] + 1, "raw-html", "warning", "raw HTML <" . lc($1) . "> is dropped by the PDF renderer (text may glue together)");
+      }
+      while ($s =~ /(?<![\\^])\^([^ ^\n]{1,40})\^/g) {
+        $emit->($ln, $-[0] + 1, "supsub-dialect", "hint", "renders as a superscript in the PDF (Obsidian shows ^...^ literally)");
+      }
+      while ($s =~ /(?<![~\\])~([^ ~\n]{1,40})~(?!~)/g) {
+        $emit->($ln, $-[0] + 1, "supsub-dialect", "hint", "renders as a subscript in the PDF (Obsidian shows ~...~ literally)");
+      }
+      if ($s =~ /(?<![(<"])\bhttps?:\/\//) {
+        $emit->($ln, $-[0] + 1, "bare-url", "hint", "bare URLs are not auto-linked in the PDF - wrap in <...> or [text](url)");
+      }
+      my $c = () = $s =~ /%%/g;
+      if ($c) { $pct += $c; $pct_ln = $ln; }
+      $prev_para = ($s =~ /\S/ && $s !~ /^[ \t]/ && $s !~ /^(?:#{1,6}[ \t]|>|[-*+][ \t]|\d+[.)][ \t]|\|)/) ? 1 : 0;
+    }
+    if ($pct % 2) {
+      $emit->($pct_ln, 1, "comment-unpaired", "warning", "unpaired %% - Obsidian hides everything after it; the PDF keeps it as literal text");
+    }
+    for my $x (@f) {
+      my ($ln, $col, $code, $sev, $msg) = @$x;
+      if ($fmt eq "json") {
+        $msg =~ s/(["\\])/\\$1/g;
+        print "{\"line\":$ln,\"col\":$col,\"code\":\"$code\",\"severity\":\"$sev\",\"message\":\"$msg\"}\n";
+      } else {
+        print "$file:$ln:$col: $msg [$code]\n";
+      }
+    }
+  ' "$1" "$2"
+}
+if [[ "${1:-}" == "--lint" ]]; then
+  shift
+  fmt="text"
+  [[ "${1:-}" == "--json" ]] && { fmt="json"; shift; }
+  [[ $# -ge 1 ]] || { echo "Usage: $(basename "$0") --lint [--json] <file.md>" >&2; exit 64; }
+  lint "$fmt" "$1"
+  exit 0
+fi
+
 # ── main: parse options, check deps/template, build the page-setup include once,
 #    then fan the per-file work out to bounded-concurrency `--convert-one` workers ──
 case "${1:-}" in

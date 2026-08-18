@@ -152,6 +152,7 @@ Scope it to `net.daringfireball.markdown` + `public.plain-text` (not
 mirrorstone file1.md [file2.md ...]
 mirrorstone --lint [--json] file.md    # list constructs that will read
                                        # differently in the PDF than in Obsidian
+mirrorstone -- ./--weird-name.md       # everything after `--` is a file, not a flag
 ```
 
 Each input produces `<stem>.pdf` next to the source file (any extension is
@@ -162,6 +163,47 @@ count — `nproc` on Linux, `hw.ncpu` on macOS, `getconf` as the POSIX
 fallback, else 4); a
 single summary notification is shown at the end. `mirrorstone --help` /
 `--version` print the version.
+
+Mode dispatch reads the first argument, so a note whose *filename* collides with
+a flag (`--lint.md`, `-V.md`) needs the standard **`--` end-of-options
+terminator**: after `--`, every remaining argument is treated as a file.
+
+**Exit codes** (identical on macOS and Linux — derived from the per-file
+outcomes, not from the platform's `xargs`):
+
+| Code | Meaning |
+|---|---|
+| `0` | every input converted |
+| `1` | no input converted (all failed or were skipped) |
+| `123` | partial batch — at least one success **and** at least one failure/skip |
+| `64` | usage error (no input files) |
+
+When the typst compile step fails, the **generated typst source is preserved**
+under `$TMPDIR` as `mirrorstone-failed.XXXXXX.typ`, and its path is printed in
+the failure status line and the log — typst's own error message quotes line
+numbers of that generated file, so it is the thing you need to open. Nothing is
+preserved when the render succeeds.
+
+### Linting
+
+`--lint` is advisory (exit 0 even with findings) and reports `file:line:col
+message [code]`, or newline-delimited JSON with `--json` for editor integration.
+Codes cover Obsidian-dialect divergences (`heading-interrupt`, `quote-interrupt`,
+`task-state-nonstandard`, `embed-note`, `plugin-block`, `raw-html`,
+`supsub-dialect`, `bare-url`, `comment-unpaired`, `frontmatter-kept`) plus the
+math macros Obsidian's KaTeX renders and the PDF math engine cannot:
+
+| Code | What Obsidian shows vs. the PDF |
+|---|---|
+| `math-mhchem` | `\ce{…}` / `\pu{…}` — mhchem is unsupported; the raw TeX is printed as text. |
+| `math-substack` | `\substack{a \\ b}` mis-renders — the stacked rows collapse into the sub/superscript. |
+| `math-html` | `\htmlClass` / `\htmlId` / `\href` in math — printed as raw TeX text. |
+| `math-color` | `\color{…}` parses, but the color is silently dropped. |
+
+Math rules scan inside `$…$` / `$$…$$` spans only, so the same macro in prose, a
+code span, or a fenced block is never flagged. Like every other rule, the
+scanner is **line-local**: a display block whose `$$` delimiters sit on their own
+lines is a known miss.
 
 ### Environment overrides
 
@@ -205,7 +247,14 @@ over the parsed AST. The filter is four passes plus a document-level pass:
 
 `md-pretty.typ` carries the styling: Obsidian accent colors, callout boxes,
 equal-width table rebuild, italic-capable emphasis fallback, monochrome callout
-icons, justified Korean body typography, code/quote styling.
+icons, justified Korean body typography, code/quote styling. It also shadows
+typst's `mat` to repair one writer/engine mismatch: pandoc emits
+`mat(delim: "||", …)` for `\begin{vmatrix}` and `\begin{Vmatrix}`, and typst
+rejects a two-character delimiter outright — so a note holding a determinant or
+a norm used to abort the whole render. The shim maps that one value to the `‖`
+symbol and forwards every other delimiter (including `none`, an
+`(open, close)` pair, and nested `mat`) untouched. Since pandoc conflates the
+two environments, a determinant also renders with `‖`.
 
 ## Security posture
 

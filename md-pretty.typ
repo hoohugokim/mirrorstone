@@ -207,6 +207,29 @@
   underline(stroke: 0.5pt + _accent_soft, offset: 2pt, it)
 }
 
+// ── Math: matrix delimiter shim (v1.3.0) ──
+// pandoc's typst writer maps LaTeX matrix environments to `mat(delim: …)`:
+//   pmatrix → "("   bmatrix → "["   Bmatrix → "{"
+//   vmatrix → "||"  Vmatrix → "||"  matrix/smallmatrix → no mat() at all
+// but typst's `delim` takes ONE character (or a symbol, `none`, or an
+// (open, close) pair), so the two-character "||" aborts the whole render with
+// `expected exactly one character` — a user-reported FATAL for any note holding
+// a determinant or a norm. Shadowing `mat` here maps that single bad value onto
+// the ‖ symbol and forwards everything else — including `none`, an (open,
+// close) array, `augment:`, and nested `mat` calls — untouched, so this is a
+// pure repair with no styling opinion.
+//
+// Note the loss of information upstream: pandoc 3.10.2 emits "||" for BOTH
+// vmatrix (single bar, determinant) and Vmatrix (double bar, norm), so a
+// determinant renders with ‖ here. Rendering IS the fix relative to a fatal
+// abort; if pandoc ever distinguishes them, this maps "|" through unchanged
+// already. tests/cases/31_math_matrices.test.sh carries a canary that fails if
+// a future pandoc introduces a different multi-character delim.
+#let mat(delim: "(", ..args) = math.mat(
+  delim: if delim == "||" { math.bar.v.double } else { delim },
+  ..args,
+)
+
 // ── Code (inline + block) ──
 // Korean inside `backticks` must have a font fallback — SF Mono / JetBrains
 // Mono / Fira Code have no Hangul glyphs, so Typst falls back to a default

@@ -36,7 +36,7 @@ fc-list | grep -i -E 'pretendard|noto sans cjk kr|dejavu sans' | sort -u   # con
 
 ```bash
 ./install.sh
-mirrorstone --version          # → "Mirrorstone 1.2.0" (must match VERSION in the script)
+mirrorstone --version          # → "Mirrorstone 1.3.0" (must match VERSION in the script)
 command -v mirrorstone         # → ~/.local/bin/mirrorstone (a symlink)
 ```
 

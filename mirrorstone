@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mirrorstone v1.2.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
+# Mirrorstone v1.3.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
 # v1.0:   AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
 #         raw typst passthrough disabled; parallel; mktemp randomized.
 # v1.0.1: Linux support — core count via nproc (was macOS-only sysctl, which
@@ -18,8 +18,16 @@
 #         the vault), dark code-block token theme (default light theme was
 #         unreadable on the dark block), --lint [--json], MIRRORSTONE_QUIET,
 #         -pandoc_title_block (a leading %-line silently ate text).
+# v1.3.0: math fidelity + failure ergonomics — \begin{Vmatrix}/\begin{vmatrix}
+#         no longer FATAL the render (pandoc emits typst's `mat(delim: "||")`,
+#         which typst rejects; md-pretty.typ shadows `mat` and maps it to ‖),
+#         --lint gains math-macro rules (mhchem, substack, html, color), a
+#         failed typst compile now KEEPS its generated .typ so the error is
+#         inspectable, `--` end-of-options terminator, batch exit code no
+#         longer depends on BSD-vs-GNU xargs, workers clean their temps on
+#         TERM/INT so a cancelled batch leaves nothing in the vault.
 set -euo pipefail
-VERSION="1.2.0"
+VERSION="1.3.0"
 # Prepend the usual per-user tool dirs so a caller that never sourced a login
 # profile (cron, systemd user units, desktop file managers) still finds the
 # toolchain: Homebrew on macOS, ~/.local/bin (install.sh's symlink target) and
@@ -51,6 +59,15 @@ esac
 # -pandoc_title_block: without it a note OPENING with %%comment%% (or any
 # leading %-line) is parsed as a pandoc title block and silently swallowed.
 PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute-pandoc_title_block"
+
+# ── `--` end-of-options terminator (v1.3.0) ──
+# Every mode below dispatches on a literal $1 (--lint, --prepass, --convert-one,
+# --help, --version), so a note whose FILENAME collides with one of them was
+# unreachable. A leading `--` marks the rest of the argv as files: each dispatch
+# consults $1 only when OPTS_END is 0. Must be resolved here, before the first
+# dispatch — the mode blocks below are interleaved with the function defs.
+OPTS_END=0
+if [[ "${1:-}" == "--" ]]; then shift; OPTS_END=1; fi
 
 notify() {  # injection-safe: positional argv to `on run argv` (carried from v1.12)
   # MIRRORSTONE_QUIET: single guard silences every branch — for callers (the
@@ -176,9 +193,18 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   fi
   tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
   prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
-  local rc=0 tmptyp tmpout
+  local rc=0 tmptyp="" tmpout="" kept=""
   tmptyp="$(mktemp "$dir/.mirrorstone.XXXXXX")" || { rm -f "$tmpfile"; echo "FAILED (mktemp typ): $f"; return 1; }
   tmpout="$(mktemp "$dir/.mirrorstone-out.XXXXXX")" || { rm -f "$tmpfile" "$tmptyp"; echo "FAILED (mktemp out): $f"; return 1; }
+  # v1.3.0: the three temps above are removed on every normal path, but a
+  # CANCELLED batch (the editor extension kills its child) used to leave the two
+  # dot-files sitting in the user's vault. Unlink them on TERM/INT. Bound here,
+  # after the mktemps, so the handler can name them; EXIT is deliberately NOT
+  # trapped (the normal path already cleans up, and an EXIT trap in this shell
+  # would fire for unrelated subshells). Exit codes follow the 128+signal
+  # convention so a caller can still tell cancellation from a render failure.
+  trap 'rm -f "$tmpfile" "$tmptyp" "$tmpout" 2>/dev/null; exit 143' TERM
+  trap 'rm -f "$tmpfile" "$tmptyp" "$tmpout" 2>/dev/null; exit 130' INT
   # Step 1: Markdown → typst SOURCE, written to a hidden dot-file in the doc dir
   # (so relative `#image(...)` resolves). No --pdf-engine: we compile in step 2,
   # which keeps pandoc's `./toPdfViaTempFile*` scratch out of the user's folder.
@@ -205,16 +231,39 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
       --input mirrorstone-font="$FONT" \
       --input mirrorstone-os="$OS_NAME" \
       "$tmptyp" "$tmpout" || rc=$?
+    # v1.3.0 — diagnosability. A typst error quotes the offending line of the
+    # GENERATED source, by a temp name we are one line away from deleting, so
+    # the report was unactionable. Preserve that source under $TMP_BASE (out of
+    # the user's vault) and name it in the status line + log. Only for a failed
+    # compile — a successful render never leaves anything behind.
+    # BSD mktemp substitutes only TRAILING X's ("…XXXXXX.typ" yields a file
+    # literally named XXXXXX.typ on macOS), so the .typ suffix is added by
+    # renaming the already-unique name; if that name is somehow taken we keep
+    # the extension-less file rather than clobbering it.
+    if (( rc != 0 )) || [[ ! -s "$tmpout" ]]; then
+      if kept="$(mktemp "${TMP_BASE%/}/mirrorstone-failed.XXXXXX" 2>/dev/null)"; then
+        if [[ ! -e "$kept.typ" && ! -L "$kept.typ" ]] && mv -f "$tmptyp" "$kept.typ" 2>/dev/null; then
+          rm -f "$kept" 2>/dev/null; kept="$kept.typ"
+        elif ! cat "$tmptyp" > "$kept" 2>/dev/null; then
+          rm -f "$kept" 2>/dev/null; kept=""
+        fi
+      else kept=""; fi
+    fi
   fi
   rm -f "$tmpfile" "$tmptyp"
   if (( rc == 0 )) && [[ -s "$tmpout" ]]; then
     mv -f "$tmpout" "$output"
     echo "SUCCESS: $output ($(du -h "$output" | cut -f1))"; return 0
-  else rm -f "$tmpout" 2>/dev/null; echo "FAILED (exit $rc): $f"; return 1; fi
+  else
+    rm -f "$tmpout" 2>/dev/null
+    echo "FAILED (exit $rc): $f"
+    [[ -n "$kept" ]] && echo "generated typst kept at $kept (typst's error above refers to it by its previous temp name)"
+    return 1
+  fi
 }
 
 # ── worker mode (used by the parallel fan-out in Task 12) ──
-if [[ "${1:-}" == "--convert-one" ]]; then
+if (( ! OPTS_END )) && [[ "${1:-}" == "--convert-one" ]]; then
   shift
   rc=0
   status="$(convert_one "$1" "${MIRRORSTONE_PAGESETUP:?}")" || rc=$?  # || guards set -e
@@ -225,7 +274,7 @@ if [[ "${1:-}" == "--convert-one" ]]; then
 fi
 
 # ── prepass debug mode: emit the pre-pandoc text transform to stdout (for tests) ──
-if [[ "${1:-}" == "--prepass" ]]; then
+if (( ! OPTS_END )) && [[ "${1:-}" == "--prepass" ]]; then
   prepass "${2:?usage: --prepass FILE}" /dev/stdout
   exit $?
 fi
@@ -297,6 +346,30 @@ lint() {  # lint FORMAT FILE
       if ($s !~ /^ {0,3}\[[^\]]+\]:/ && $s =~ /(?<![(<"])\bhttps?:\/\//) {
         $emit->($ln, $-[0] + 1, "bare-url", "hint", "bare URLs are not auto-linked in the PDF - wrap in <...> or [text](url)");
       }
+      # v1.3.0 — math macros Obsidian renders (KaTeX) but the PDF math engine
+      # cannot: pandoc texmath either bails ("Could not convert TeX math",
+      # emitting the source as literal text) or silently drops the effect. The
+      # scan is per math SPAN, not per line, so prose that merely mentions
+      # \color or \ce is never flagged; spans are taken from the code-span-
+      # blanked line, so `\ce{H2O}` in a code span (and anything inside a fence,
+      # skipped above) stays silent. Known miss, shared with every other rule
+      # here: a display block whose $$ delimiters sit on their OWN lines is not
+      # scanned - this scanner is line-local by design.
+      while ($s =~ /\$\$(.+?)\$\$|(?<![\$\\])\$([^\$\n]+?)\$(?!\$)/g) {
+        my ($mb, $mo) = defined($1) ? ($1, $-[1]) : ($2, $-[2]);
+        while ($mb =~ /\\(ce|pu)[ \t]*\{/g) {
+          $emit->($ln, $mo + $-[0] + 1, "math-mhchem", "warning", "mhchem is not supported by the PDF math engine - \\$1 renders as raw TeX text");
+        }
+        while ($mb =~ /\\substack\b/g) {
+          $emit->($ln, $mo + $-[0] + 1, "math-substack", "warning", "\\substack mis-renders in the PDF - the stacked rows collapse into the sub/superscript");
+        }
+        while ($mb =~ /\\(htmlClass|htmlId|href)\b/g) {
+          $emit->($ln, $mo + $-[0] + 1, "math-html", "warning", "\\$1 in math is not supported by the PDF math engine - renders as raw TeX text");
+        }
+        while ($mb =~ /\\color\b/g) {
+          $emit->($ln, $mo + $-[0] + 1, "math-color", "warning", "\\color parses, but the color is silently dropped in the PDF");
+        }
+      }
       my $c = () = $s =~ /%%/g;
       if ($c) { $pct += $c; $pct_ln = $ln; }
       $prev_para = ($s =~ /\S/ && $s !~ /^[ \t]/ && $s !~ /^(?:#{1,6}[ \t]|>|[-*+][ \t]|\d+[.)][ \t]|\|)/) ? 1 : 0;
@@ -316,7 +389,7 @@ lint() {  # lint FORMAT FILE
     }
   ' "$1" "$2"
 }
-if [[ "${1:-}" == "--lint" ]]; then
+if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   shift
   fmt="text"
   [[ "${1:-}" == "--json" ]] && { fmt="json"; shift; }
@@ -327,14 +400,17 @@ fi
 
 # ── main: parse options, check deps/template, build the page-setup include once,
 #    then fan the per-file work out to bounded-concurrency `--convert-one` workers ──
-case "${1:-}" in
-  -h|--help)
-    echo "Mirrorstone $VERSION"
-    echo "Usage: $(basename "$0") <file.md> ..."
-    echo "       $(basename "$0") --lint [--json] <file.md>"
-    exit 0;;
-  -V|--version) echo "Mirrorstone $VERSION"; exit 0;;
-esac
+if (( ! OPTS_END )); then
+  case "${1:-}" in
+    -h|--help)
+      echo "Mirrorstone $VERSION"
+      echo "Usage: $(basename "$0") <file.md> ..."
+      echo "       $(basename "$0") --lint [--json] <file.md>"
+      echo "       $(basename "$0") -- <file.md> ...   # everything after -- is a file"
+      exit 0;;
+    -V|--version) echo "Mirrorstone $VERSION"; exit 0;;
+  esac
+fi
 (( $# > 0 )) || { echo "Usage: $(basename "$0") <file.md> ..." >&2; exit 64; }
 for c in pandoc typst; do command -v "$c" >/dev/null || die "Missing dependency: $c"; done
 [[ -f "$HEADER_PATH" ]] || die "Missing template: $HEADER_PATH"
@@ -367,17 +443,37 @@ worklog="$(mktemp "${TMP_BASE%/}/mirrorstone_wlog.XXXXXX")"
 trap 'rm -f "$pagesetup" "$worklog"' EXIT INT TERM
 export MIRRORSTONE_WORKER_LOG="$worklog"
 
-# Fan out: one `--convert-one` worker per file, bounded at ncpu. xargs returns
-# 123 if any invocation exits 1-125, which we map to overall failure.
-rc=0
-printf '%s\0' "$@" | xargs -0 -P "$ncpu" -n1 "$0" --convert-one || rc=$?
+# Fan out: one `--convert-one` worker per file, bounded at ncpu. The xargs exit
+# code is kept only as the fallback for "nothing ran at all" (see below).
+xrc=0
+printf '%s\0' "$@" | xargs -0 -P "$ncpu" -n1 "$0" --convert-one || xrc=$?
 
 # Merge worker log fragments into the main log (avoids interleaved block writes).
 cat "$worklog" >> "$LOGFILE" 2>/dev/null || true
 
-# Summary notification.
+# Per-file outcome counts, from the worker log (one status line per worker; the
+# v1.3.0 "generated typst kept at …" note is an extra line and matches neither).
 ok_n="$(grep -c '^SUCCESS' "$worklog" 2>/dev/null || true)"        # grep -c prints 0 on no match
 fail_n="$(grep -cE '^(FAILED|SKIP)' "$worklog" 2>/dev/null || true)"
+ok_n="${ok_n:-0}"; fail_n="${fail_n:-0}"
+
+# v1.3.0 — platform-independent batch status. It used to be whatever xargs
+# returned, and the two xargs disagree: GNU reports 123 when a child exits
+# 1-125, BSD (macOS) reports 1 — so a caller could not portably tell "some files
+# failed" from "all files failed". DERIVE it from the counts instead:
+#   any failure with ≥1 success → 123 (partial)   all failed → 1   all good → 0
+# xargs's own code survives only when the log describes nothing (xargs could not
+# exec us at all: 126/127, or a worker died on a signal, 125) — otherwise a
+# silent no-op would report success.
+rc="$xrc"
+if (( ok_n + fail_n > 0 )); then
+  if   (( fail_n == 0 )); then rc=0
+  elif (( ok_n == 0 ));   then rc=1
+  else                         rc=123
+  fi
+fi
+
+# Summary notification.
 if (( rc == 0 )); then notify "mirrorstone ✓" "Converted ${ok_n} file(s)" "Glass"
 else notify "mirrorstone ✗" "${ok_n} ok, ${fail_n} failed — see log" "Basso"; fi
 exit "$rc"

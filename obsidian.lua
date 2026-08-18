@@ -123,6 +123,94 @@ local IMG_EXT = {
   png=true, jpg=true, jpeg=true, gif=true, svg=true, webp=true,
   bmp=true, tif=true, tiff=true, avif=true, jxl=true,
 }
+
+-- ── Vault-wide attachment resolution (v1.4.0) ──
+-- Obsidian resolves a BARE `![[image.png]]` across the whole vault: the target
+-- carries no path at all. pandoc hands that basename to the typst writer
+-- verbatim, typst reads it DOC-RELATIVE, and so a note that embeds an
+-- attachment kept elsewhere in the vault (the usual `Attachments/` folder)
+-- failed its ENTIRE render with "file not found" — even with
+-- MIRRORSTONE_VAULT_ROOT set, which widens typst's PERMISSION boundary but
+-- never touched resolution.
+--
+-- The CLI indexes the vault once per invocation into a `basename<TAB>vault-
+-- relative-path` file and names it in MIRRORSTONE_ATTACH_MAP, and passes the
+-- document's own directory as the `mirrorstonedir` metadata key. Both are
+-- consulted lazily: a note whose embeds all resolve doc-relative never opens
+-- the map.
+local DOC_DIR = nil
+local ATTACH, ATTACH_LOADED = nil, false
+
+-- `mirrorstonedir` must be readable BEFORE the Image handler runs. Within one
+-- filter table pandoc applies Meta only after the block/inline walk, so this is
+-- its own pass, placed first in the returned list (passes run in order).
+local meta_filter = {
+  Meta = function(m)
+    if m.mirrorstonedir then
+      local d = pandoc.utils.stringify(m.mirrorstonedir)
+      if d ~= "" then DOC_DIR = d end
+    end
+    return nil
+  end,
+}
+
+local function load_attach()
+  ATTACH_LOADED = true
+  local path = os.getenv("MIRRORSTONE_ATTACH_MAP")
+  if not path or path == "" then return end
+  local fh = io.open(path, "r")
+  if not fh then return end
+  local t = {}
+  for line in fh:lines() do
+    local base, rel = line:match("^([^\t]+)\t(.+)$")
+    -- Defense in depth: the CLI only ever writes vault-INTERNAL relative paths.
+    -- An absolute path or a `..` component means the map is not what we wrote,
+    -- so refuse it rather than emit an #image() that climbs out of the vault.
+    if base and rel and rel:sub(1, 1) ~= "/"
+       and not ("/" .. rel .. "/"):find("/%.%./") then
+      local cur = t[base]
+      -- Ambiguity is normal in a vault (the same basename at several depths).
+      -- Resolve it deterministically — SHORTEST vault-relative path, ties
+      -- broken lexicographically — never "whichever line find emitted first".
+      if not cur or #rel < #cur or (#rel == #cur and rel < cur) then t[base] = rel end
+    end
+  end
+  fh:close()
+  ATTACH = t
+end
+
+-- Vault-relative path → doc-dir-relative path: the `../` climb from the
+-- document's directory up to the vault root, then the indexed path. The
+-- generated typst source is written INTO the document's directory, so its
+-- relative #image() resolves from there. Both inputs are absolute and already
+-- normalized by the CLI (`cd && pwd`, hence no trailing slash except for "/"),
+-- which makes the climb a pure string-prefix count.
+local function doc_relative(rel)
+  local vr = (VAULT_ROOT:gsub("/+$", ""))
+  local dd = (DOC_DIR:gsub("/+$", ""))
+  local up = ""
+  if dd ~= vr then
+    if dd:sub(1, #vr + 1) ~= vr .. "/" then return nil end   -- doc outside the vault
+    local n = 1
+    for _ in dd:sub(#vr + 2):gmatch("/") do n = n + 1 end
+    up = string.rep("../", n)
+  end
+  return up .. rel
+end
+
+local function resolve_attachment(src)
+  -- A src containing "/" is the author being EXPLICIT about the path — that is
+  -- never second-guessed, so `![[Attachments/x.png]]` stays doc-relative.
+  if not (VAULT_ROOT and DOC_DIR) or src:find("/", 1, true) then return src end
+  -- A file beside the note wins; that is what Obsidian picks too.
+  local probe = io.open(DOC_DIR .. "/" .. src, "r")
+  if probe then probe:close(); return src end
+  if not ATTACH_LOADED then load_attach() end
+  local rel = ATTACH and ATTACH[src]
+  if not rel then return src end   -- unknown basename: leave it, fail as before
+  return doc_relative(rel) or src
+end
+
 local function wikilink_image(el)
   if not el.classes:includes("wikilink") then return nil end
   local ext = el.src:match("%.(%w+)$")
@@ -138,6 +226,10 @@ local function wikilink_image(el)
       if h then el.attributes.height = h .. "px" end
     end
     if w or alt == el.src then el.caption = pandoc.Inlines({}) end
+    -- LAST: the caption test above compares against the ORIGINAL src (a
+    -- pipe-less embed's display text equals it), so rewriting earlier would
+    -- resurrect the implicit-figure caption.
+    el.src = resolve_attachment(el.src)
     return el
   end
   local link = pandoc.Link(strip_display_hashes(el.caption), VAULT_ROOT and el.src or ".")
@@ -362,4 +454,6 @@ local h1_filter = {
   end,
 }
 
-return { comment_filter, callout_filter, wikilink_filter, zwsp_filter, h1_filter }
+-- meta_filter first: it only captures `mirrorstonedir`, which the wikilink pass
+-- needs for vault-wide attachment resolution.
+return { meta_filter, comment_filter, callout_filter, wikilink_filter, zwsp_filter, h1_filter }

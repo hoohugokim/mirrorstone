@@ -11,6 +11,11 @@ assert_contains "$(cat "$RM")" 'mirrorstone-failed' '93 docs: README documents t
 assert_contains "$(cat "$RM")" 'end-of-options'     '93 docs: README documents the -- terminator'
 assert_contains "$(cat "$RM")" '`123`'              '93 docs: README documents the batch exit codes'
 assert_contains "$(cat "$RM")" 'math-mhchem'        '93 docs: README documents the math lint codes'
+# v1.4.0 — vault-wide attachment resolution: semantics, tie-break, escape hatch.
+assert_contains "$(cat "$RM")" 'Attachment resolution' '93 docs: README has an attachment-resolution section'
+assert_contains "$(cat "$RM")" 'shortest vault-relative path' '93 docs: README documents the shortest-path rule'
+assert_contains "$(cat "$RM")" 'embed-unresolved'    '93 docs: README documents the embed-unresolved lint code'
+assert_contains "$(cat "$RM")" 'never rewritten'     '93 docs: README documents the explicit-path escape hatch'
 # the version string in the Linux smoke checklist must track VERSION
 V="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$ROOT/mirrorstone")"
 assert_contains "$(cat "$ROOT/tests/LINUX-SMOKE.md")" "Mirrorstone $V" \

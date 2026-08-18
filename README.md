@@ -30,6 +30,9 @@ stack is just **pandoc + typst** — no `python3`.
 - **Wiki-links & image embeds** — `[[note]]`, `[[#heading]]`, `[[note|display]]`;
   `![[image.png]]` renders the image (with `![[image.png|300]]` sizing). Note
   transclusion (`![[note]]`) is not rendered — it degrades to a link.
+- **Vault-wide attachment resolution** — with `MIRRORSTONE_VAULT_ROOT` set, a
+  bare `![[image.png]]` is found anywhere in the vault, the way Obsidian finds
+  it (see [Attachment resolution](#attachment-resolution)).
 - **Math** — inline/display `$…$` / `$$…$$`, with a fix for a pandoc→typst
   sup/sub gluing bug.
 - **Highlights** — `==text==` renders as a highlighted span, as in Obsidian.
@@ -184,14 +187,50 @@ the failure status line and the log — typst's own error message quotes line
 numbers of that generated file, so it is the thing you need to open. Nothing is
 preserved when the render succeeds.
 
+### Attachment resolution
+
+Obsidian resolves a bare `![[image.png]]` **across the whole vault** — the embed
+carries no path, and the file usually lives in a central `Attachments/` folder
+far from the note. A PDF renderer has no such index, so the bare name used to be
+handed to typst as a *document-relative* path and the whole render died with
+`file not found`.
+
+Set **`MIRRORSTONE_VAULT_ROOT`** and Mirrorstone builds that index for you: one
+`find` per invocation (not per file) maps every image basename under the vault to
+its vault-relative path, and an unresolvable bare embed is rewritten to reach it.
+The rules, in order:
+
+1. A target containing a `/` is **never rewritten** — that is the author being
+   explicit, and it is also the escape hatch when you want to force one specific
+   file (note that such a path is read relative to the *note*, not the vault
+   root, which is where Obsidian differs).
+2. A file **beside the note** wins, exactly as in Obsidian.
+3. Otherwise the vault index is consulted. If the same basename exists at
+   several depths, the **shortest vault-relative path** wins (ties broken
+   lexicographically) — the choice is deterministic, never "whichever the
+   filesystem listed first".
+4. No match: the target is left alone and the render fails as it did before.
+   `mirrorstone --lint` reports these ahead of time as `embed-unresolved`.
+
+Only image extensions are indexed (`png jpg jpeg gif svg webp bmp tif tiff avif
+jxl`), dot-directories (`.obsidian`, `.trash`, `.git`) are skipped, and symlinks
+inside the vault are neither followed nor listed, so the walk cannot leave the
+vault. That last rule has a functional cost, and it is deliberate: an attachment
+reached through a symlink — a classic `Attachments -> /Volumes/Media/att` — is
+**not indexed**, so a bare embed pointing at it will not resolve. Only the vault
+root you name may itself be a symlink; that one is followed. Without
+`MIRRORSTONE_VAULT_ROOT` nothing is indexed and nothing is rewritten — the
+behavior is byte-for-byte what it was before.
+
 ### Linting
 
 `--lint` is advisory (exit 0 even with findings) and reports `file:line:col
 message [code]`, or newline-delimited JSON with `--json` for editor integration.
 Codes cover Obsidian-dialect divergences (`heading-interrupt`, `quote-interrupt`,
-`task-state-nonstandard`, `embed-note`, `plugin-block`, `raw-html`,
-`supsub-dialect`, `bare-url`, `comment-unpaired`, `frontmatter-kept`) plus the
-math macros Obsidian's KaTeX renders and the PDF math engine cannot:
+`task-state-nonstandard`, `embed-note`, `embed-unresolved`, `plugin-block`,
+`raw-html`, `supsub-dialect`, `bare-url`, `comment-unpaired`,
+`frontmatter-kept`) plus the math macros Obsidian's KaTeX renders and the PDF
+math engine cannot:
 
 | Code | What Obsidian shows vs. the PDF |
 |---|---|
@@ -205,6 +244,22 @@ code span, or a fenced block is never flagged. Like every other rule, the
 scanner is **line-local**: a display block whose `$$` delimiters sit on their own
 lines is a known miss.
 
+`embed-unresolved` covers `![[…]]` wikilink embeds **only** — a markdown-syntax
+image (`![](path)`) is currently neither resolved vault-wide nor linted. It
+follows the render's resolution order (doc-relative first, then the vault index,
+and the index only when `MIRRORSTONE_VAULT_ROOT` is exported to the **lint**
+invocation as well and the note lives under it), so linting without that variable
+reports a vault-wide embed as unresolved — which is what a render without it
+would do. Parity is close but not exact: the scanner is line-local text
+matching, so an embed written inside a 4-space indented code block, or one sitting
+inside an inline `%%…%%` comment, can still be flagged even though the render
+never tries to resolve it.
+
+Note the cost of the index: `--lint` with `MIRRORSTONE_VAULT_ROOT` set rebuilds
+the attachment index on **every invocation** (roughly 0.3 s on a 100k-file vault),
+which is fine for command-line use but not for lint-on-type — a caller wiring
+`--lint` to keystrokes should cache the result itself.
+
 ### Environment overrides
 
 | Variable | Purpose |
@@ -214,17 +269,20 @@ lines is a known miss.
 | `MIRRORSTONE_SKIP_FONT_CHECK` | Skip the warn-only Pretendard font check. |
 | `MIRRORSTONE_FONT` | Primary document font across body, headings, and callouts (default `Pretendard`). Must be visible to typst; CJK/Korean falls back automatically. E.g. `MIRRORSTONE_FONT="EB Garamond" mirrorstone notes.md`. |
 | `MIRRORSTONE_QUIET` | Set to any non-empty value to suppress all OS notifications — for callers (editors, scripts) that surface progress themselves. |
-| `MIRRORSTONE_VAULT_ROOT` | Opt-in: widen typst's render root from the document's directory to your vault, so vault-relative `![[images]]` resolve — and wikilink targets are kept instead of neutralized. Only set this for trees you trust (see Security). |
+| `MIRRORSTONE_VAULT_ROOT` | Opt-in: widen typst's render root from the document's directory to your vault, so vault-relative `![[images]]` resolve — wikilink targets are kept instead of neutralized, and a bare `![[image.png]]` is resolved vault-wide ([Attachment resolution](#attachment-resolution)). Only set this for trees you trust (see Security). |
 
-(`MIRRORSTONE_PAGESETUP` / `MIRRORSTONE_WORKER_LOG` are internal contracts for
-the parallel `--convert-one` worker mode and are set automatically.)
+(`MIRRORSTONE_PAGESETUP` / `MIRRORSTONE_WORKER_LOG` / `MIRRORSTONE_ATTACH_MAP`
+are internal contracts for the parallel `--convert-one` worker mode and are set
+automatically.)
 
 ## How it works
 
 A small pre-pandoc text pass (perl) strips a BOM, strips colon-bearing YAML
 front-matter, and — only when a pipe table directly follows a callout title —
 inserts the blank line pandoc needs to parse it. Then pandoc runs `obsidian.lua`
-over the parsed AST. The filter is four passes plus a document-level pass:
+over the parsed AST. The filter is four passes plus a document-level pass (with a
+metadata-only pass ahead of them, which just captures the document's directory
+for attachment resolution):
 
 1. **callouts** — `> [!type] Title` blockquotes → a trusted
    `#callout("type", "Title")[ … ]` typst block. The body keeps its parsed AST
@@ -232,7 +290,10 @@ over the parsed AST. The filter is four passes plus a document-level pass:
    items. `type`/`title` are escaped for the typst string context.
 2. **wiki-links** — `[[note]]`, `[[#heading]]`, `[[note|display]]` →
    `Link(display, ".")`, matched across the `Str`/`Space` run pandoc produces
-   (adjacent CJK wiki-links handled).
+   (adjacent CJK wiki-links handled). `![[image.png]]` becomes a real `Image`,
+   and under `MIRRORSTONE_VAULT_ROOT` an unresolvable bare basename is rewritten
+   from the vault index the CLI built (see
+   [Attachment resolution](#attachment-resolution)).
 3. **ZWSP hyphen-breaking** — inserts `U+200B` between digit-hyphen-digit in
    prose. Descent is halted into `Link` / `Code` / `Math`, and URL-shaped tokens
    are skipped, so link text, URL targets, code, and math are never touched.
@@ -272,6 +333,16 @@ often via a Finder Quick Action whose working directory was `$HOME`.
   `MIRRORSTONE_VAULT_ROOT` widens that root to the vault you name — a
   deliberate, opt-in trade: vault-relative embeds resolve, and any note in
   that vault can now reference any file under it.
+- **The attachment index stays inside the vault** — the `find` that builds it is
+  run with `-H`, never `-L`: only the vault root you name is followed through a
+  symlink. A symlink *inside* the vault is neither followed nor listed at all — it
+  is not a regular file, so the `-type f` test never emits it and the directory
+  prune never descends it — which is why a link pointing at `$HOME` cannot pull
+  outside paths into the map. Every indexed path is additionally re-checked to be
+  under the vault root. The filter then refuses any map entry that is absolute or
+  carries a `..` component, so a rewritten `![[image.png]]` can only ever name a
+  file inside the render root. The index itself is a `mktemp` file under
+  `$TMPDIR`, removed by the same trap as the other temps.
 - **Render timeout** — each conversion step (the pandoc pass, then the typst
   render) is wrapped in a portable perl-alarm timeout.
 - **Randomized temp files** — `mktemp` trailing-`X` templates with a `|| die`

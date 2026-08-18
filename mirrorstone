@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mirrorstone v1.3.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
+# Mirrorstone v1.4.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
 # v1.0:   AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
 #         raw typst passthrough disabled; parallel; mktemp randomized.
 # v1.0.1: Linux support — core count via nproc (was macOS-only sysctl, which
@@ -26,8 +26,24 @@
 #         inspectable, `--` end-of-options terminator, batch exit code no
 #         longer depends on BSD-vs-GNU xargs, workers clean their temps on
 #         TERM/INT so a cancelled batch leaves nothing in the vault.
+# v1.4.0: Obsidian-style vault-wide attachment resolution — a bare
+#         ![[image.png]] whose file lives elsewhere in the vault (the usual
+#         Attachments/ folder) used to FATAL the whole render, because the
+#         basename was handed to typst as a doc-relative path and
+#         MIRRORSTONE_VAULT_ROOT only widened typst's permission boundary, not
+#         resolution. Under MIRRORSTONE_VAULT_ROOT the parent now indexes the
+#         vault's image files ONCE per invocation (basename → vault-relative
+#         path) and the filter rewrites such an embed to a doc-relative path;
+#         ambiguous basenames resolve to the SHORTEST path (ties lexicographic),
+#         a target containing "/" is never rewritten, dot-directories are
+#         skipped. New lint rule embed-unresolved warns before you render.
+#         The index walk uses `find -H`, so a SYMLINKED vault root is indexed
+#         (symlinks inside the vault remain neither followed nor listed).
+#         A document outside MIRRORSTONE_VAULT_ROOT now says so on stderr
+#         instead of silently disabling vault features (advisory; exit code
+#         and stdout are unchanged).
 set -euo pipefail
-VERSION="1.3.0"
+VERSION="1.4.0"
 # Prepend the usual per-user tool dirs so a caller that never sourced a login
 # profile (cron, systemd user units, desktop file managers) still finds the
 # toolchain: Homebrew on macOS, ~/.local/bin (install.sh's symlink target) and
@@ -172,6 +188,58 @@ prepass() {  # prepass SRC DST
   ' "$1" > "$2"
 }
 
+# ── vault attachment index (v1.4.0) ──
+# Obsidian resolves a bare `![[image.png]]` VAULT-WIDE; before this, the CLI
+# handed that basename to typst as a DOC-relative path, so a note embedding an
+# attachment kept elsewhere in the vault failed its whole render with "file not
+# found". Index the vault into `basename<TAB>vault-relative-path` lines; the Lua
+# filter consults the file named by MIRRORSTONE_ATTACH_MAP (see obsidian.lua).
+#
+# Cheap by construction: ONE `find` per invocation — never once per file — and
+# none at all when MIRRORSTONE_VAULT_ROOT is unset. Shared verbatim by the
+# render path and by --lint, so the two always agree about what resolves.
+#
+# The walk cannot leave the vault. `find` is invoked with -H, never -L: -H follows
+# ONLY the path operand, so a symlinked vault root is still walked, while symlinks
+# INSIDE the vault are neither followed nor listed — such a link is `-type l`, so
+# the `-type f` test never prints it and the `-type d` prune never descends it.
+# A link pointing at $HOME therefore cannot pull outside paths into the map. The
+# functional cost is deliberate: symlinked files and directories inside the vault
+# are not indexed. (-H must precede the path operand; BSD find rejects it after.)
+# Dot-directories (.obsidian, .trash, .git) are pruned; Obsidian does not resolve
+# into them either. `-mindepth 1` keeps that prune from eating a vault whose OWN
+# directory name begins with a dot.
+#
+# perl -CSDA, not -CSD: -A decodes @ARGV as UTF-8 too. Without it the vault-root
+# argument stays a BYTE string while the paths read from STDIN are CHAR strings, so
+# the in-vault `index()` guard below can never match under a non-ASCII vault root
+# and the whole index came out silently EMPTY.
+build_attach_map() {  # build_attach_map VAULT_ROOT OUTFILE
+  find -H "$1" -mindepth 1 -name '.*' -type d -prune -o -type f -print0 2>/dev/null |
+    perl -CSDA -e '
+      no warnings;
+      my $r = shift; $r =~ s{/+$}{};
+      # Unicode::Normalize is core perl, but degrade quietly if it is absent.
+      my $un = eval { require Unicode::Normalize; 1 } ? 1 : 0;
+      local $/ = "\0";
+      my %seen;
+      while (my $p = <STDIN>) {
+        chomp $p;
+        next unless $p =~ /\.(?:png|jpe?g|gif|svg|webp|bmp|tiff?|avif|jxl)$/i;
+        next unless index($p, "$r/") == 0;             # paranoia: stay in-vault
+        my $rel = substr($p, length($r) + 1);
+        next if $rel =~ /[\t\n]/;                      # would corrupt the record
+        my ($b) = $rel =~ m{([^/]+)\z};
+        # macOS stores Korean filenames DECOMPOSED (NFD) while the note text is
+        # composed (NFC), so index both spellings of the key. The value stays the
+        # verbatim on-disk path.
+        my @keys = ($b);
+        push @keys, Unicode::Normalize::NFC($b), Unicode::Normalize::NFD($b) if $un;
+        for my $k (@keys) { print "$k\t$rel\n" unless $seen{"$k\t$rel"}++; }
+      }
+    ' "$1" > "$2" || true
+}
+
 convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   local f="$1" pagesetup="$2"
   [[ -f "$f" ]] || { echo "SKIP (not found): $f"; return 1; }
@@ -190,6 +258,15 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   local eff_vault="" vr
   if [[ -n "${MIRRORSTONE_VAULT_ROOT:-}" ]] && vr="$(cd "$MIRRORSTONE_VAULT_ROOT" 2>/dev/null && pwd)"; then
     if [[ "$dir" == "$vr" || "$dir" == "$vr"/* ]]; then eff_vault="$vr"; fi
+  fi
+  # v1.4.0 — the prefix test above is a silent switch: a case-mismatched root on
+  # APFS, a symlink on one side only, or a genuinely outside document all read as
+  # "no vault", and the author sees a `file not found` render failure with no hint
+  # that vault-wide resolution never ran. Say so, once, on stderr — advisory only:
+  # the exit code and stdout status line are untouched, and nothing is printed when
+  # MIRRORSTONE_VAULT_ROOT is unset (the no-vault default is not a misconfiguration).
+  if [[ -z "$eff_vault" && -n "${MIRRORSTONE_VAULT_ROOT:-}" ]]; then
+    echo "mirrorstone: warning: $f is not under MIRRORSTONE_VAULT_ROOT; vault features disabled for this file" >&2
   fi
   tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
   prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
@@ -212,11 +289,15 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   # interpolate it VERBATIM into typst source (a `"` breaks the render and is an
   # injection vector). It travels only via `typst --input` below, where typst
   # exposes it as a sys.inputs STRING that can never become code.
+  # mirrorstonedir (v1.4.0) is the document's own directory: the filter needs it
+  # to probe for a doc-relative attachment and to compute the `../` climb from
+  # here to the vault root when it rewrites a bare `![[image.png]]`.
   run_timeout 60 env MIRRORSTONE_VAULT_ROOT="$eff_vault" pandoc "$tmpfile" -t typst --standalone \
       --lua-filter="$FILTER_PATH" \
       --include-in-header="$HEADER_PATH" \
       --include-before-body="$pagesetup" \
       -M mirrorstonefile="$base" \
+      -M mirrorstonedir="$dir" \
       -V fontsize="11pt" -V papersize="a4" \
       --from="$PANDOC_FROM" -o "$tmptyp" || rc=$?
   # Step 2: compile to a hidden temp, then promote on success. --root scopes typst
@@ -284,9 +365,9 @@ fi
 #    design: pandoc's markdown reader has no sourcepos, and the editor
 #    extension consuming --json needs real positions. Advisory only — exit 0
 #    even with findings. ──
-lint() {  # lint FORMAT FILE
+lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
   perl -CSD -e '
-    my ($fmt, $file) = @ARGV;
+    my ($fmt, $file, $docdir, $mapf) = @ARGV;
     local $/; open my $fh, "<", $file or die "cannot read $file: $!\n";
     my $t = <$fh>; $t =~ s/^\x{FEFF}//;
     my @ls = split /\n/, $t, -1;
@@ -303,6 +384,33 @@ lint() {  # lint FORMAT FILE
         $emit->(1, 1, "frontmatter-kept", "hint", "frontmatter is NOT hidden here (opener must be directly followed by content and contain a colon) - it renders as a rule plus text");
       }
     }
+    # v1.4.0 — embed-unresolved. Mirrors the RENDER path exactly (obsidian.lua):
+    # a file beside the note wins; a target containing "/" is the author being
+    # explicit and is never re-resolved; otherwise the bare basename is looked up
+    # in the same vault index build_attach_map() feeds the filter. The index is
+    # present only when MIRRORSTONE_VAULT_ROOT reached THIS invocation and the
+    # note lives under it — lint without it therefore judges doc-relative only,
+    # which is exactly what such a render would do. With no doc dir at all
+    # (unreadable parent) we cannot judge, so stay silent rather than cry wolf.
+    my ($amap, $amap_loaded) = (undef, 0);
+    my $resolves = sub {
+      my ($t) = @_;
+      return 1 unless defined $docdir && length $docdir;
+      return 1 if -e "$docdir/$t";
+      return 0 if $t =~ m{/};
+      return 0 unless defined $mapf && length $mapf;
+      unless ($amap_loaded) {
+        $amap_loaded = 1; $amap = {};
+        if (open my $mh, "<", $mapf) {
+          # the outer `local $/` (slurp, for reading the note) is still in
+          # effect — restore line mode or the whole index reads as ONE record.
+          local $/ = "\n";
+          while (my $l = <$mh>) { chomp $l; my ($b) = split /\t/, $l, 2; $amap->{$b} = 1 if defined $b && length $b; }
+          close $mh;
+        }
+      }
+      return $amap->{$t} ? 1 : 0;
+    };
     my ($prev_para, $pct, $pct_ln) = (0, 0, 0);
     my ($fc, $fl) = ("", 0);   # fence char + length, matching the prepass rules
     for my $i ($start .. $#ls) {
@@ -330,8 +438,19 @@ lint() {  # lint FORMAT FILE
         $emit->($ln, $-[1] + 1, "task-state-nonstandard", "warning", "task state [$1] stays literal text in the PDF - only [ ] and [x] render");
       }
       while ($s =~ /!\[\[([^]|\n]+)(?:\|[^]\n]*)?\]\]/g) {
-        unless ($1 =~ /\.(?:png|jpe?g|gif|svg|webp|bmp|tiff?|avif|jxl)$/i) {
-          $emit->($ln, $-[0] + 1, "embed-note", "hint", "note transclusion is not rendered - it degrades to a link");
+        # Capture BEFORE $resolves runs its own matches (they clobber $1/@-).
+        # A size pipe escaped for a table cell (`![[x.png\|120]]`) leaves the
+        # backslash ON the target, so the extension test below fails and the
+        # embed is reported as a note transclusion. That is DELIBERATE: the
+        # pandoc reader keeps the backslash too, so the renderer likewise fails
+        # the extension test and degrades the embed to a link. embed-note
+        # describes what actually happens; embed-unresolved would be wrong,
+        # because such an embed never reaches typst as an image at all.
+        my ($tgt, $off) = ($1, $-[0]);
+        if ($tgt !~ /\.(?:png|jpe?g|gif|svg|webp|bmp|tiff?|avif|jxl)$/i) {
+          $emit->($ln, $off + 1, "embed-note", "hint", "note transclusion is not rendered - it degrades to a link");
+        } elsif (!$resolves->($tgt)) {
+          $emit->($ln, $off + 1, "embed-unresolved", "warning", "image embed does not resolve - the render will fail");
         }
       }
       while ($s =~ /<(br|details|summary|u|mark|sub|sup|kbd|img|span|div|table)\b/gi) {
@@ -387,14 +506,26 @@ lint() {  # lint FORMAT FILE
         print "$file:$ln:$col: $msg [$code]\n";
       }
     }
-  ' "$1" "$2"
+  ' "$1" "$2" "${3:-}" "${4:-}"
 }
 if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   shift
   fmt="text"
   [[ "${1:-}" == "--json" ]] && { fmt="json"; shift; }
   [[ $# -ge 1 ]] || { echo "Usage: $(basename "$0") --lint [--json] <file.md>" >&2; exit 64; }
-  lint "$fmt" "$1"
+  # v1.4.0: embed-unresolved needs the note's own directory (to probe for a
+  # doc-relative attachment) and, when MIRRORSTONE_VAULT_ROOT is exported to the
+  # LINT invocation too and the note lives under it, the same vault index the
+  # render path uses — so linting and rendering never disagree.
+  lintdir="$(cd "$(dirname -- "$1")" 2>/dev/null && pwd)" || lintdir=""
+  lintmap=""
+  if [[ -n "$lintdir" && -n "${MIRRORSTONE_VAULT_ROOT:-}" ]] && lvr="$(cd "$MIRRORSTONE_VAULT_ROOT" 2>/dev/null && pwd)"; then
+    if [[ "$lintdir" == "$lvr" || "$lintdir" == "$lvr"/* ]] && lintmap="$(mktemp "${TMP_BASE%/}/mirrorstone_lmap.XXXXXX" 2>/dev/null)"; then
+      trap 'rm -f "$lintmap"' EXIT INT TERM
+      build_attach_map "$lvr" "$lintmap"
+    else lintmap=""; fi
+  fi
+  lint "$fmt" "$1" "$lintdir" "$lintmap"
   exit 0
 fi
 
@@ -442,6 +573,20 @@ export MIRRORSTONE_PAGESETUP="$pagesetup" MIRRORSTONE_INSTALL_DIR LOGFILE TMP_BA
 worklog="$(mktemp "${TMP_BASE%/}/mirrorstone_wlog.XXXXXX")"
 trap 'rm -f "$pagesetup" "$worklog"' EXIT INT TERM
 export MIRRORSTONE_WORKER_LOG="$worklog"
+
+# v1.4.0 — vault attachment index, built ONCE here in the parent (never per
+# worker) and handed to the filter by path. Same `cd && pwd` normalization
+# convert_one uses for eff_vault, so the vault-relative paths in the map and the
+# worker's notion of the vault root are the same string. Workers whose document
+# lives OUTSIDE the vault get eff_vault="" and the filter ignores the map, so an
+# exported vault root still cannot affect conversions elsewhere.
+attachmap=""
+if [[ -n "${MIRRORSTONE_VAULT_ROOT:-}" ]] && avr="$(cd "$MIRRORSTONE_VAULT_ROOT" 2>/dev/null && pwd)"; then
+  attachmap="$(mktemp "${TMP_BASE%/}/mirrorstone_amap.XXXXXX")" || die "mktemp failed"
+  trap 'rm -f "$pagesetup" "$worklog" "$attachmap"' EXIT INT TERM
+  build_attach_map "$avr" "$attachmap"
+  export MIRRORSTONE_ATTACH_MAP="$attachmap"
+fi
 
 # Fan out: one `--convert-one` worker per file, bounded at ncpu. The xargs exit
 # code is kept only as the fallback for "nothing ran at all" (see below).

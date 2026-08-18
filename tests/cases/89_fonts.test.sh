@@ -35,7 +35,7 @@ if [ -n "$probe" ] && command -v pdffonts >/dev/null && command -v pdftotext >/d
     MIRRORSTONE_LOG="$D/log2" "$ROOT/mirrorstone" "$D/m.md" >/dev/null 2>&1
   assert_contains "$(pdftotext "$D/m.pdf" - 2>/dev/null)" '한글' '89 fonts: Korean still renders under a Latin primary'
   case "$(pdffonts "$D/m.pdf" 2>/dev/null)" in
-    *Pretendard*|*Noto*|*"Apple SD"*) ok '89 fonts: Korean carried by a CJK family from the chain';;
+    *Pretendard*|*Noto*|*"Apple SD"*|*AppleSDGothic*) ok '89 fonts: Korean carried by a CJK family from the chain';;
     *)                                bad '89 fonts: CJK fallback family' "no Pretendard/Noto/Apple SD in pdffonts";;
   esac
   # Linux-only: with Noto CJK present but Pretendard ABSENT, Korean must use Noto.

@@ -27,12 +27,16 @@ stack is just **pandoc + typst** — no `python3`.
 - **Obsidian callouts** — `> [!type] Title` renders as a tinted, icon-bearing,
   accent-bordered box (note/tip/warning/question/…), including tables and lists
   inside a callout.
-- **Wiki-links & image embeds** — `[[note]]`, `[[#heading]]`, `[[note|display]]`;
-  `![[image.png]]` renders the image (with `![[image.png|300]]` sizing). Note
+- **Wiki-links & image embeds** — `[[note]]`, `[[note|display]]`;
+  `![[image.png]]` renders the image (with `![[image.png|300]]` sizing, and
+  `![[image.png\|300]]` inside a table cell, where the `|` must be escaped). Note
   transclusion (`![[note]]`) is not rendered — it degrades to a link.
+- **Same-note anchors** — `[[#heading]]` / `[[#heading|display]]` becomes a
+  *working* internal PDF link (see [Anchors](#anchors)).
 - **Vault-wide attachment resolution** — with `MIRRORSTONE_VAULT_ROOT` set, a
   bare `![[image.png]]` is found anywhere in the vault, the way Obsidian finds
-  it (see [Attachment resolution](#attachment-resolution)).
+  it, and `![[Attachments/image.png]]` is read vault-relative when it is not
+  found beside the note (see [Attachment resolution](#attachment-resolution)).
 - **Math** — inline/display `$…$` / `$$…$$`, with a fix for a pandoc→typst
   sup/sub gluing bug.
 - **Highlights** — `==text==` renders as a highlighted span, as in Obsidian.
@@ -187,6 +191,46 @@ the failure status line and the log — typst's own error message quotes line
 numbers of that generated file, so it is the thing you need to open. Nothing is
 preserved when the render succeeds.
 
+### Anchors
+
+`[[#heading]]` and `[[#heading|display]]` link to a heading in the same note.
+Mirrorstone turns them into **real internal PDF links**: the pointer is matched
+against the note's headings by text and rewritten to the heading's own
+identifier. Matching is **ASCII-case-insensitively** — `[[#REAL heading]]` finds
+`## Real Heading` — but a non-ASCII letter is compared exactly as written, so
+`[[#café menu]]` does *not* find `## CAFÉ MENU`. (Korean and the other caseless
+scripts are unaffected: there is no case to fold.) An Obsidian nested-heading
+path (`[[#Parent#Child]]`) matches on its **final segment only** — the parent
+names are never checked against the real heading hierarchy, so `[[#Wrong#Child]]`
+resolves to `Child` just the same.
+
+The text being compared is the heading **as pandoc parsed it**: after smart
+punctuation, with inline markup flattened. So these degrade instead of resolving,
+even though Obsidian resolves them: a heading containing `--`, `---` or `...`
+(they become en/em dashes and an ellipsis), one containing a straight quote or
+apostrophe (it becomes curly), and any pointer that repeats the heading's own
+inline markup, HTML or math — `[[#**Bold** heading]]` misses while
+`[[#Bold heading]]` hits.
+
+A plain **markdown** intra-document link, `[text](#anchor)`, gets the same
+treatment, and it is the shape most likely to have been *fatal* before: pandoc's
+typst writer reads any leading-`#` target as a label reference, and a
+GitHub-style table of contents never matches one, because pandoc strips a leading
+digit run out of the identifier — `## 1. Optimizer` is `optimizer` while the TOC
+entry points at `#1-optimizer`. This form is matched **exactly**, not by heading
+text: it names an identifier, so it is checked against the identifiers the
+document really emits — headings, fenced divs (`::: {#id}`), bracketed spans
+(`[text]{#id}`), tables and figures. A fenced code block's `{#id}` is *not*
+among them: pandoc's typst writer drops that one, so an anchor to it degrades.
+
+An anchor that matches nothing degrades to the same dead styled link an
+unresolvable `[[note]]` gets — it is never passed through to the renderer, which
+would abort the whole document. Two known limits: a heading that only exists
+because Mirrorstone *injected* it from the filename cannot be linked, and when a
+note repeats a heading text the anchor goes to the **first** one (Obsidian does
+the same). `[[note#heading]]` — an anchor in *another* note — is a cross-note
+link and stays a plain, non-clickable target.
+
 ### Attachment resolution
 
 Obsidian resolves a bare `![[image.png]]` **across the whole vault** — the embed
@@ -200,17 +244,37 @@ Set **`MIRRORSTONE_VAULT_ROOT`** and Mirrorstone builds that index for you: one
 its vault-relative path, and an unresolvable bare embed is rewritten to reach it.
 The rules, in order:
 
-1. A target containing a `/` is **never rewritten** — that is the author being
-   explicit, and it is also the escape hatch when you want to force one specific
-   file (note that such a path is read relative to the *note*, not the vault
-   root, which is where Obsidian differs).
-2. A file **beside the note** wins, exactly as in Obsidian.
-3. Otherwise the vault index is consulted. If the same basename exists at
-   several depths, the **shortest vault-relative path** wins (ties broken
-   lexicographically) — the choice is deterministic, never "whichever the
+1. A file **beside the note** wins, exactly as in Obsidian — for every form of
+   target, including an explicit path. That probe is the escape hatch when you
+   want to force one specific file: a *doc-relative* path that exists is
+   **never rewritten**.
+2. A target containing a `/` that did *not* resolve beside the note is retried
+   against the **vault root** — that is Obsidian's "Absolute path in vault" link
+   format (`![[Attachments/image.png]]`), which used to abort the render. A
+   target with a `..` component is refused rather than re-rooted, so a rewritten
+   embed can never climb out of the render root. A target starting with `/` is
+   already root-relative for typst and is passed through untouched.
+3. A **bare basename** is looked up in the vault index. If the same basename
+   exists at several depths, the **shortest vault-relative path** wins (ties
+   broken lexicographically) — the choice is deterministic, never "whichever the
    filesystem listed first".
 4. No match: the target is left alone and the render fails as it did before.
    `mirrorstone --lint` reports these ahead of time as `embed-unresolved`.
+
+Only `![[…]]` embeds get this treatment. A **markdown-syntax** image
+(`![](image.png)`) is read exactly as typst reads it — relative to the note (or
+to the render root for a leading `/`) — with no vault lookup, so a markdown image
+naming a file that only lives in `Attachments/` still fails the render even
+though Obsidian resolves it. `--lint` says so explicitly rather than pretending
+otherwise.
+
+**Remote images** (`![alt](https://…)`, `![[https://…]]`) are a different
+divergence: typst has no network access, so it cannot fetch them at all. Rather
+than abort, Mirrorstone degrades them to a **link** — the alt text when you wrote
+one, otherwise the URL itself — and `--lint` reports `image-remote`. One caveat
+inherited from Obsidian's own syntax: a **purely numeric** alt is an image *size*,
+not alt text (`![1920](https://…)`, `![[https://…|300x200]]`), so it is dropped
+rather than shown, and the link text falls back to the URL.
 
 Only image extensions are indexed (`png jpg jpeg gif svg webp bmp tif tiff avif
 jxl`), dot-directories (`.obsidian`, `.trash`, `.git`) are skipped, and symlinks
@@ -227,13 +291,14 @@ behavior is byte-for-byte what it was before.
 `--lint` is advisory (exit 0 even with findings) and reports `file:line:col
 message [code]`, or newline-delimited JSON with `--json` for editor integration.
 Codes cover Obsidian-dialect divergences (`heading-interrupt`, `quote-interrupt`,
-`task-state-nonstandard`, `embed-note`, `embed-unresolved`, `plugin-block`,
-`raw-html`, `supsub-dialect`, `bare-url`, `comment-unpaired`,
+`task-state-nonstandard`, `embed-note`, `embed-unresolved`, `image-remote`,
+`plugin-block`, `raw-html`, `supsub-dialect`, `bare-url`, `comment-unpaired`,
 `frontmatter-kept`) plus the math macros Obsidian's KaTeX renders and the PDF
 math engine cannot:
 
 | Code | What Obsidian shows vs. the PDF |
 |---|---|
+| `image-remote` | A remote image (`![](https://…)`, `![[https://…]]`) — typst cannot fetch URLs, so it renders as a link. |
 | `math-mhchem` | `\ce{…}` / `\pu{…}` — mhchem is unsupported; the raw TeX is printed as text. |
 | `math-substack` | `\substack{a \\ b}` mis-renders — the stacked rows collapse into the sub/superscript. |
 | `math-html` | `\htmlClass` / `\htmlId` / `\href` in math — printed as raw TeX text. |
@@ -244,16 +309,39 @@ code span, or a fenced block is never flagged. Like every other rule, the
 scanner is **line-local**: a display block whose `$$` delimiters sit on their own
 lines is a known miss.
 
-`embed-unresolved` covers `![[…]]` wikilink embeds **only** — a markdown-syntax
-image (`![](path)`) is currently neither resolved vault-wide nor linted. It
-follows the render's resolution order (doc-relative first, then the vault index,
-and the index only when `MIRRORSTONE_VAULT_ROOT` is exported to the **lint**
-invocation as well and the note lives under it), so linting without that variable
-reports a vault-wide embed as unresolved — which is what a render without it
-would do. Parity is close but not exact: the scanner is line-local text
-matching, so an embed written inside a 4-space indented code block, or one sitting
-inside an inline `%%…%%` comment, can still be flagged even though the render
-never tries to resolve it.
+`embed-unresolved` covers both `![[…]]` embeds and markdown-syntax images
+(`![](path)`), and each is judged by what the **render** will actually do — which
+is not the same thing for the two syntaxes. An `![[…]]` embed follows the render's
+full resolution order (beside the note, then the vault root for an explicit path,
+then the vault index — and the index only when `MIRRORSTONE_VAULT_ROOT` is
+exported to the **lint** invocation as well and the note lives under it, so
+linting without that variable reports a vault-wide embed as unresolved, exactly as
+a render without it would). A markdown-syntax image is *not* resolved vault-wide
+by the render, so one that only the vault index could find is reported as fatal
+with a message naming that divergence, even though Obsidian displays it fine.
+
+Parity is close but not exact, because the scanner is line-local text matching.
+Inline `%%…%%` comment spans and 4-space indented code blocks are blanked before
+scanning (as fenced blocks and code spans already were), so findings no longer
+appear on text the PDF never sees. Both have honest limits:
+
+- Only a `%%…%%` pair **on one line** is blanked. A pair spanning a line break,
+  and the block form (`%%` alone on its own line, which the pre-pandoc pass strips
+  from the render), are invisible to a line-local scanner, so a finding inside one
+  of those *can* still be a phantom.
+- The indented-code detection is best-effort and gives up while a **list item or
+  a footnote definition** is open, because the continuation lines of both are
+  indented too and those really do render.
+
+Markdown-image destinations get two deliberate skips and one decode. A
+destination containing a **space** is skipped: all three spellings
+(`![a](my pic.png)`, `![a](<my pic.png>)`, `![a](my%20pic.png)`) in fact render —
+pandoc hands typst the *decoded* path — so calling them fatal would be the wrong
+guess, and lint stays quiet rather than pretend to know the cases where they
+would not. The `%20` spelling is percent-**decoded** before the existence check,
+so a correctly escaped filename that is on disk is no longer reported as missing.
+The reference form `![alt][ref]` is skipped as well, and a `data:` URI is never
+looked up on disk at all — pandoc inlines it as typst bytes.
 
 Note the cost of the index: `--lint` with `MIRRORSTONE_VAULT_ROOT` set rebuilds
 the attachment index on **every invocation** (roughly 0.3 s on a 100k-file vault),
@@ -280,20 +368,28 @@ automatically.)
 A small pre-pandoc text pass (perl) strips a BOM, strips colon-bearing YAML
 front-matter, and — only when a pipe table directly follows a callout title —
 inserts the blank line pandoc needs to parse it. Then pandoc runs `obsidian.lua`
-over the parsed AST. The filter is four passes plus a document-level pass (with a
-metadata-only pass ahead of them, which just captures the document's directory
-for attachment resolution):
+over the parsed AST. The filter is four passes plus a document-level pass (with
+two collect-only passes ahead of them: one captures the document's directory for
+attachment resolution, the other records every identifier the document will emit
+as a typst label — headings, divs, spans, tables, figures — for anchors):
 
 1. **callouts** — `> [!type] Title` blockquotes → a trusted
    `#callout("type", "Title")[ … ]` typst block. The body keeps its parsed AST
    (lists stay lists); `SoftBreak`s become `LineBreak`s except inside list
    items. `type`/`title` are escaped for the typst string context.
-2. **wiki-links** — `[[note]]`, `[[#heading]]`, `[[note|display]]` →
-   `Link(display, ".")`, matched across the `Str`/`Space` run pandoc produces
-   (adjacent CJK wiki-links handled). `![[image.png]]` becomes a real `Image`,
-   and under `MIRRORSTONE_VAULT_ROOT` an unresolvable bare basename is rewritten
-   from the vault index the CLI built (see
-   [Attachment resolution](#attachment-resolution)).
+2. **wiki-links** — `[[note]]`, `[[note|display]]` → `Link(display, ".")`, matched
+   across the `Str`/`Space` run pandoc produces (adjacent CJK wiki-links
+   handled). `[[#heading]]` is rewritten to the heading's identifier so it
+   becomes a working internal link (see [Anchors](#anchors)); a leading-`#`
+   target is *never* handed to the renderer as-is **in either syntax** — wikilink
+   or markdown `[text](#anchor)` — because pandoc's typst writer reads one as a
+   label reference and aborts the document when no such label exists. A target's
+   trailing backslash is stripped first, since a wikilink inside a pipe-table
+   cell has to escape its `|` and the reader leaves that backslash on the target.
+   `![[image.png]]` becomes a real `Image`, and under `MIRRORSTONE_VAULT_ROOT` a
+   bare basename or a vault-relative path is rewritten from the vault index the
+   CLI built (see [Attachment resolution](#attachment-resolution)). A remote
+   image — either syntax — degrades to a link, since typst cannot fetch URLs.
 3. **ZWSP hyphen-breaking** — inserts `U+200B` between digit-hyphen-digit in
    prose. Descent is halted into `Link` / `Code` / `Math`, and URL-shaped tokens
    are skipped, so link text, URL targets, code, and math are never touched.
@@ -335,14 +431,21 @@ often via a Finder Quick Action whose working directory was `$HOME`.
   that vault can now reference any file under it.
 - **The attachment index stays inside the vault** — the `find` that builds it is
   run with `-H`, never `-L`: only the vault root you name is followed through a
-  symlink. A symlink *inside* the vault is neither followed nor listed at all — it
-  is not a regular file, so the `-type f` test never emits it and the directory
-  prune never descends it — which is why a link pointing at `$HOME` cannot pull
-  outside paths into the map. Every indexed path is additionally re-checked to be
-  under the vault root. The filter then refuses any map entry that is absolute or
-  carries a `..` component, so a rewritten `![[image.png]]` can only ever name a
-  file inside the render root. The index itself is a `mktemp` file under
-  `$TMPDIR`, removed by the same trap as the other temps.
+  symlink. A symlink *inside* the vault is neither followed nor listed **by that
+  walk** — it is not a regular file, so the `-type f` test never emits it and the
+  directory prune never descends it — which is why a link pointing at `$HOME`
+  cannot pull outside paths into the map. Every indexed path is additionally
+  re-checked to be under the vault root. The filter then refuses any map entry
+  that is absolute or carries a `..` component, so a rewritten `![[image.png]]`
+  can only ever name a file inside the render root. The index itself is a `mktemp`
+  file under `$TMPDIR`, removed by the same trap as the other temps.
+
+  That guarantee is about **what gets indexed**, not about what typst will open.
+  An *explicitly pathed* embed (`![[Att/x.png]]`) is never looked up in the index:
+  it is probed directly, and so it follows an in-vault symlink exactly as typst
+  itself does when it opens the file. Widening the render root to a vault
+  therefore also trusts the symlinks inside that vault — which is the same
+  opt-in trade the root widening already is.
 - **Render timeout** — each conversion step (the pandoc pass, then the typst
   render) is wrapped in a portable perl-alarm timeout.
 - **Randomized temp files** — `mktemp` trailing-`X` templates with a `|| die`

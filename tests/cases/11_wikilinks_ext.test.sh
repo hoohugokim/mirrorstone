@@ -32,6 +32,20 @@ assert_contains "$out" '200px' '11 wl-ext: |WxH sets height too'
 out="$(native 'edge [[a]b]] case')"
 assert_contains "$out" 'Link' '11 wl-ext: [[a]b]] is now a link (reader corner case, documented)'
 
+# v1.4.1 — an EMPTY target. Easy to type (`![[|300]]` is a size with the name
+# forgotten), and typst rejects `#link("")` outright: under a vault root the
+# neutralizing fallback kept "" because an empty string is TRUTHY in Lua, so one
+# such typo aborted the whole PDF. Now it degrades like any dead link.
+out="$(MIRRORSTONE_VAULT_ROOT=/tmp native 'x ![[|300]] y and [[|disp]] z')"
+assert_not_contains "$out" '( "" , "" )' '11 wl-ext: an empty target never reaches the renderer'
+assert_contains "$out" '( "." , "" )' '11 wl-ext: an empty target degrades to the dead-link form'
+D0="$(mktemp -d)"
+printf '# T\n\nx ![[|300]] y and [[|disp]] z\n' > "$D0/e.md"
+MIRRORSTONE_VAULT_ROOT="$D0" MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 \
+  MIRRORSTONE_QUIET=1 MIRRORSTONE_LOG="$D0/l" "$ROOT/mirrorstone" "$D0/e.md" >/dev/null 2>&1
+[ -s "$D0/e.pdf" ] && ok '11 wl-ext: an empty wikilink target no longer fatals the render' \
+                   || bad '11 wl-ext: empty target' 'no e.pdf — #link("") still reaches typst'
+
 # e2e: MIRRORSTONE_VAULT_ROOT widens `typst --root` from the doc dir to the
 # vault, so a vault-relative image (../) can render — and stays BLOCKED
 # without it (the security default is unchanged).

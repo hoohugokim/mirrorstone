@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mirrorstone v1.4.0 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
+# Mirrorstone v1.4.1 — Markdown → Obsidian-styled PDF via pandoc(+Lua filter) → typst.
 # v1.0:   AST Lua filter replaces the v1.x text preprocessor; python3 dropped;
 #         raw typst passthrough disabled; parallel; mktemp randomized.
 # v1.0.1: Linux support — core count via nproc (was macOS-only sysctl, which
@@ -42,8 +42,37 @@
 #         A document outside MIRRORSTONE_VAULT_ROOT now says so on stderr
 #         instead of silently disabling vault features (advisory; exit code
 #         and stdout are unchanged).
+# v1.4.1: "any real note exports" — the remaining classes that killed a render.
+#         INTRA-DOC ANCHORS no longer FATAL, in EITHER syntax: pandoc's typst
+#         writer reads a leading-# target as a LABEL reference, and a heading
+#         carries pandoc's slug identifier, so the reference never matched.
+#         [[#heading]] is matched against the headings by text (ASCII-case-
+#         insensitively; nested #Parent#Child paths match the final segment) and
+#         rewritten into a WORKING internal link. A plain markdown [t](#anchor)
+#         is matched EXACTLY against the identifiers the document really emits
+#         (headings, divs, spans, tables, figures) — a GitHub-style numbered TOC
+#         was a guaranteed fatal, since pandoc strips the leading digit run and
+#         `## 1. Optimizer` is <optimizer>, never <1-optimizer>. Anything
+#         unmatched degrades to a dead styled link instead of aborting.
+#         A wikilink inside a PIPE-TABLE cell must escape its |, and the reader
+#         leaves that backslash on the TARGET, so its anchor missed every heading
+#         and its note link named an impossible path; stripped now.
+#         REMOTE images no longer FATAL either — typst cannot fetch URLs, so
+#         ![alt](https://…) and ![[https://…]] degrade to a link (new lint code
+#         image-remote). An escaped size pipe, mandatory inside a table cell
+#         (![[img.svg\|120]]), keeps its image instead of degrading to link
+#         garbage. A PATHED embed (![[Attachments/x.png]] — Obsidian's absolute-
+#         path-in-vault form) now falls back to the vault root when the
+#         doc-relative reading misses; doc-relative still wins, `..` is refused.
+#         --lint gains markdown-syntax images (![](ghost.png) was invisible to
+#         it yet fatal in the render), stops scanning inside %%comments%% and
+#         4-space indented code (a FOOTNOTE definition opens the same guard a
+#         list item does — its indented continuation renders), percent-DECODES a
+#         destination before judging it, skips data: URIs, reads a balanced paren
+#         pair in a destination (Shot(1).png), and stops warning about leading-/
+#         targets while still warning when one carries a `..` component.
 set -euo pipefail
-VERSION="1.4.0"
+VERSION="1.4.1"
 # Prepend the usual per-user tool dirs so a caller that never sourced a login
 # profile (cron, systemd user units, desktop file managers) still finds the
 # toolchain: Homebrew on macOS, ~/.local/bin (install.sh's symlink target) and
@@ -365,14 +394,18 @@ fi
 #    design: pandoc's markdown reader has no sourcepos, and the editor
 #    extension consuming --json needs real positions. Advisory only — exit 0
 #    even with findings. ──
-lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
+lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
   perl -CSD -e '
-    my ($fmt, $file, $docdir, $mapf) = @ARGV;
+    my ($fmt, $file, $docdir, $mapf, $vault) = @ARGV;
     local $/; open my $fh, "<", $file or die "cannot read $file: $!\n";
     my $t = <$fh>; $t =~ s/^\x{FEFF}//;
     my @ls = split /\n/, $t, -1;
     my @f;
     my $emit = sub { push @f, [@_] };
+    # v1.4.1 — typst has no network access, so a remote image is degraded to a
+    # link by the filter rather than FATALing the render. Same scheme test the
+    # filter uses (obsidian.lua is_remote).
+    my $is_remote = sub { $_[0] =~ m{^[A-Za-z][A-Za-z0-9+.-]*://} ? 1 : 0 };
     my $start = 0;
     if ($t =~ /\A---\r?\n/) {
       if ($t =~ /\A(---\r?\n(?=\S)(.*?)\r?\n---\r?\n)/s && index($2, ":") >= 0) {
@@ -384,24 +417,24 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
         $emit->(1, 1, "frontmatter-kept", "hint", "frontmatter is NOT hidden here (opener must be directly followed by content and contain a colon) - it renders as a rule plus text");
       }
     }
-    # v1.4.0 — embed-unresolved. Mirrors the RENDER path exactly (obsidian.lua):
-    # a file beside the note wins; a target containing "/" is the author being
-    # explicit and is never re-resolved; otherwise the bare basename is looked up
-    # in the same vault index build_attach_map() feeds the filter. The index is
+    # v1.4.0 — embed-unresolved. Mirrors the RENDER path (obsidian.lua) in order:
+    # a file beside the note wins; then, v1.4.1, a target holding a "/" is retried
+    # against the VAULT ROOT (Obsidian absolute-path-in-vault form, `..` refused)
+    # and a leading-"/" target is judged against the render root, which typst
+    # resolves it from; otherwise the bare basename is looked up in the same vault
+    # index build_attach_map() feeds the filter. The index and the vault root are
     # present only when MIRRORSTONE_VAULT_ROOT reached THIS invocation and the
     # note lives under it — lint without it therefore judges doc-relative only,
     # which is exactly what such a render would do. With no doc dir at all
     # (unreadable parent) we cannot judge, so stay silent rather than cry wolf.
+    # The one deliberate DIVERGENCE is markdown-syntax images: the render does
+    # not resolve those vault-wide, so they are judged with $vaultwide=0 and get
+    # a message that says so instead of the generic one.
     my ($amap, $amap_loaded) = (undef, 0);
-    my $resolves = sub {
-      my ($t) = @_;
-      return 1 unless defined $docdir && length $docdir;
-      return 1 if -e "$docdir/$t";
-      return 0 if $t =~ m{/};
-      return 0 unless defined $mapf && length $mapf;
+    my $load_amap = sub {
       unless ($amap_loaded) {
         $amap_loaded = 1; $amap = {};
-        if (open my $mh, "<", $mapf) {
+        if (defined $mapf && length $mapf && open my $mh, "<", $mapf) {
           # the outer `local $/` (slurp, for reading the note) is still in
           # effect — restore line mode or the whole index reads as ONE record.
           local $/ = "\n";
@@ -409,10 +442,48 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
           close $mh;
         }
       }
-      return $amap->{$t} ? 1 : 0;
+      return $amap;
+    };
+    # → 1 resolves · 0 does not · -1 resolves ONLY through the vault index, which
+    # the caller passing $vaultwide=0 (markdown-syntax images) does not get.
+    my $resolves = sub {
+      my ($t, $vaultwide) = @_;
+      return 1 unless defined $docdir && length $docdir;
+      # v1.4.1 — a leading "/" is already root-relative FOR TYPST, and `typst
+      # --root` is the vault whenever the note lives inside it, else the
+      # directory holding the note. Such a target renders fine, yet was warned about.
+      if ($t =~ m{^/}) {
+        # The `..` refusal the sibling branch below already has: the RENDER never
+        # emits an #image() that climbs out of the root (obsidian.lua refuses it,
+        # and the typst sandbox refuses it again), so a `..` component means the
+        # render fails. Without this test `![[/../outside.png]]` stayed SILENT
+        # while the render died on "cannot access files outside of the project
+        # sandbox" — the exact case lint exists to catch.
+        return 0 if "$t/" =~ m{/\.\./};
+        my $root = (defined $vault && length $vault) ? $vault : $docdir;
+        return -e "$root$t" ? 1 : 0;
+      }
+      return 1 if -e "$docdir/$t";
+      if ($t =~ m{/}) {
+        # v1.4.1 — an explicit path is read doc-relative FIRST (just above), then
+        # against the vault root: Obsidian is "Absolute path in vault" format.
+        # Mirrors resolve_attachment() in obsidian.lua, `..` refusal included.
+        return 0 unless defined $vault && length $vault;
+        return 0 if "/$t/" =~ m{/\.\./};
+        return -e "$vault/$t" ? 1 : 0;
+      }
+      return $load_amap->()->{$t} ? ($vaultwide ? 1 : -1) : 0;
     };
     my ($prev_para, $pct, $pct_ln) = (0, 0, 0);
     my ($fc, $fl) = ("", 0);   # fence char + length, matching the prepass rules
+    # v1.4.1 — 4-space INDENTED code blocks. Only fences were skipped, so an
+    # `![[x.png]]` shown as a code SAMPLE inside an indented block produced a
+    # phantom embed finding (the render never resolves it: pandoc parses it as
+    # code). Best-effort, and deliberately conservative: a line counts as
+    # indented code only when it is >=4 spaces (or a tab) deep, the line above
+    # was blank or itself indented code, and no list is open — a list item is
+    # continued by indented lines too, and THOSE do render.
+    my ($icode, $prev_blank, $in_list) = (0, 1, 0);
     for my $i ($start .. $#ls) {
       my $l = $ls[$i]; my $ln = $i + 1;
       if ($l =~ /^ {0,3}(`{3,}|~{3,})[ \t]*(\w*)/) {
@@ -423,10 +494,34 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
           }
           $fc = $ch; $fl = $len;
         } elsif ($ch eq $fc && $len >= $fl) { $fc = ""; $fl = 0; }
-        $prev_para = 0; next;
+        $prev_para = 0; $prev_blank = 0; $icode = 0; next;
       }
       next if $fc ne "";
+      if ($l =~ /^[ \t]*\r?$/) { $prev_blank = 1; $prev_para = 0; next; }   # a blank line closes nothing
+      if ($l =~ /^(?: {4,}|\t)/) {
+        $icode = 1 if !$in_list && ($prev_blank || $icode);
+      } else {
+        $icode = 0;
+        # A FOOTNOTE DEFINITION is continued by indented lines exactly as a list
+        # item is, and those continuation lines really do render — so it must open
+        # the same guard. Without it the indented-code heuristic read a footnote
+        # continuation as a code sample and an unresolvable `![[ghost.png]]` inside
+        # one lost its embed-unresolved warning (a v1.4.0 → v1.4.1 regression)
+        # while the render still died on it.
+        if    ($l =~ /^ {0,3}(?:[-*+]|\d+[.)])[ \t]/) { $in_list = 1 }
+        elsif ($l =~ /^ {0,3}\[\^[^\]]*\]:/)          { $in_list = 1 }
+        elsif ($prev_blank)                           { $in_list = 0 }
+      }
+      $prev_blank = 0;
+      if ($icode) { $prev_para = 0; next; }
       my $s = $l; $s =~ s/`[^`]*`/" " x length($&)/ge;   # blank code spans, keep columns
+      # v1.4.1 — inline %%comments%% are Obsidian-hidden and the Lua filter
+      # STRIPS them, so anything inside one never reaches the PDF: blank paired
+      # spans exactly as code spans are blanked (columns preserved), or every
+      # rule below reports findings on text the reader will never see. The %%
+      # count for comment-unpaired is taken from $s, so a blanked PAIR simply
+      # stops contributing its (even) two markers — an unpaired one still does.
+      $s =~ s/%%.*?%%/" " x length($&)/ge;
       # a setext underline closes the paragraph above it (it IS a heading)
       if ($prev_para && $s =~ /^ {0,3}(?:=+|-+)[ \t]*\r?$/) { $prev_para = 0; next; }
       if ($prev_para && $s =~ /^#{1,6}[ \t]/) {
@@ -439,18 +534,58 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
       }
       while ($s =~ /!\[\[([^]|\n]+)(?:\|[^]\n]*)?\]\]/g) {
         # Capture BEFORE $resolves runs its own matches (they clobber $1/@-).
-        # A size pipe escaped for a table cell (`![[x.png\|120]]`) leaves the
-        # backslash ON the target, so the extension test below fails and the
-        # embed is reported as a note transclusion. That is DELIBERATE: the
-        # pandoc reader keeps the backslash too, so the renderer likewise fails
-        # the extension test and degrades the embed to a link. embed-note
-        # describes what actually happens; embed-unresolved would be wrong,
-        # because such an embed never reaches typst as an image at all.
         my ($tgt, $off) = ($1, $-[0]);
-        if ($tgt !~ /\.(?:png|jpe?g|gif|svg|webp|bmp|tiff?|avif|jxl)$/i) {
+        # v1.4.1 — a size pipe escaped for a table cell (`![[x.png\|120]]`) puts
+        # the backslash ON the target in pandoc-the-reader too; the renderer now
+        # strips it (obsidian.lua) instead of failing the extension test and
+        # degrading the embed to link garbage, so strip it here as well or lint
+        # and render disagree about what this embed even IS.
+        $tgt =~ s/\\+$//;
+        if ($is_remote->($tgt)) {
+          $emit->($ln, $off + 1, "image-remote", "warning", "remote image renders as a link in the PDF (typst cannot fetch URLs)");
+        } elsif ($tgt !~ /\.(?:png|jpe?g|gif|svg|webp|bmp|tiff?|avif|jxl)$/i) {
           $emit->($ln, $off + 1, "embed-note", "hint", "note transclusion is not rendered - it degrades to a link");
-        } elsif (!$resolves->($tgt)) {
+        } elsif (!$resolves->($tgt, 1)) {
           $emit->($ln, $off + 1, "embed-unresolved", "warning", "image embed does not resolve - the render will fail");
+        }
+      }
+      # v1.4.1 — markdown-syntax images. Invisible to lint before this, yet a
+      # missing local one is just as FATAL in the render as a wikilink embed.
+      # The render divergence is real and reported honestly: markdown images are
+      # NOT resolved vault-wide here (Obsidian does resolve them), so one that
+      # only the vault index could find still kills the render.
+      # The destination may itself hold a BALANCED paren pair — `Shot(1).png` is
+      # what a screenshot tool writes — and a plain [^)]* stopped at the inner
+      # one, judging "Shot(1" instead. One nesting level is all markdown link
+      # destinations allow unescaped, and it still cannot run past the first
+      # unmatched ")", so two images on one line stay two matches.
+      while ($s =~ /!\[[^\]\n]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)/g) {
+        my ($tgt, $off) = ($1, $-[0]);
+        $tgt =~ s/^[ \t]+//; $tgt =~ s/[ \t]+$//;
+        $tgt =~ s/[ \t]+(?:"[^"]*"|\x27[^\x27]*\x27)$//;   # a quoted title
+        $tgt =~ s/\A<(.*)>\z/$1/;
+        # A data: URI is INLINED by pandoc as typst bytes(...) — no filesystem
+        # lookup happens at all, so it always renders. (Tested before decoding:
+        # the payload is full of %XX-looking base64.)
+        next if $tgt =~ /\Adata:/i;
+        # pandoc hands the typst writer the DECODED destination (`my%20pic.png` →
+        # image("my pic.png")), so the check must decode too or a correctly
+        # escaped filename reads as missing.
+        $tgt =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
+        # A destination holding a space renders fine in practice (verified on
+        # pandoc 3.10.2 + typst 0.13, all three spellings), and lint has no
+        # business guessing at the cases where it would not — stay silent. The
+        # test sits AFTER the decode so both spellings are treated alike.
+        next if $tgt eq "" || $tgt =~ /[ \t]/ || $tgt =~ /\A#/;
+        if ($is_remote->($tgt)) {
+          $emit->($ln, $off + 1, "image-remote", "warning", "remote image renders as a link in the PDF (typst cannot fetch URLs)");
+          next;
+        }
+        my $r = $resolves->($tgt, 0);
+        if ($r == 0) {
+          $emit->($ln, $off + 1, "embed-unresolved", "warning", "image does not resolve - the render will fail");
+        } elsif ($r < 0) {
+          $emit->($ln, $off + 1, "embed-unresolved", "warning", "a markdown-syntax image is not resolved vault-wide the way ![[...]] is - the render will fail");
         }
       }
       while ($s =~ /<(br|details|summary|u|mark|sub|sup|kbd|img|span|div|table)\b/gi) {
@@ -462,7 +597,10 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
       while ($s =~ /(?<![~\\])~([^ ~\n\[\]]{1,40})~(?!~)/g) {
         $emit->($ln, $-[0] + 1, "supsub-dialect", "hint", "renders as a subscript in the PDF (Obsidian shows ~...~ literally)");
       }
-      if ($s !~ /^ {0,3}\[[^\]]+\]:/ && $s =~ /(?<![(<"])\bhttps?:\/\//) {
+      # `[` joins the lookbehind in v1.4.1: a url right after it is a wikilink or
+      # link-label target (`[[https://…]]`, `![[https://…]]`), which the PDF DOES
+      # linkify — the "not auto-linked" advice was simply wrong there.
+      if ($s !~ /^ {0,3}\[[^\]]+\]:/ && $s =~ /(?<![(<"\[])\bhttps?:\/\//) {
         $emit->($ln, $-[0] + 1, "bare-url", "hint", "bare URLs are not auto-linked in the PDF - wrap in <...> or [text](url)");
       }
       # v1.3.0 — math macros Obsidian renders (KaTeX) but the PDF math engine
@@ -506,7 +644,7 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP
         print "$file:$ln:$col: $msg [$code]\n";
       }
     }
-  ' "$1" "$2" "${3:-}" "${4:-}"
+  ' "$1" "$2" "${3:-}" "${4:-}" "${5:-}"
 }
 if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   shift
@@ -517,15 +655,19 @@ if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   # doc-relative attachment) and, when MIRRORSTONE_VAULT_ROOT is exported to the
   # LINT invocation too and the note lives under it, the same vault index the
   # render path uses — so linting and rendering never disagree.
+  # v1.4.1 adds the effective vault root itself: a leading-`/` target and an
+  # Obsidian "absolute path in vault" target both resolve against it (the render
+  # does the same — typst --root IS the vault for a note inside it).
   lintdir="$(cd "$(dirname -- "$1")" 2>/dev/null && pwd)" || lintdir=""
-  lintmap=""
+  lintmap=""; lintvault=""
   if [[ -n "$lintdir" && -n "${MIRRORSTONE_VAULT_ROOT:-}" ]] && lvr="$(cd "$MIRRORSTONE_VAULT_ROOT" 2>/dev/null && pwd)"; then
     if [[ "$lintdir" == "$lvr" || "$lintdir" == "$lvr"/* ]] && lintmap="$(mktemp "${TMP_BASE%/}/mirrorstone_lmap.XXXXXX" 2>/dev/null)"; then
       trap 'rm -f "$lintmap"' EXIT INT TERM
       build_attach_map "$lvr" "$lintmap"
+      lintvault="$lvr"
     else lintmap=""; fi
   fi
-  lint "$fmt" "$1" "$lintdir" "$lintmap"
+  lint "$fmt" "$1" "$lintdir" "$lintmap" "$lintvault"
   exit 0
 fi
 

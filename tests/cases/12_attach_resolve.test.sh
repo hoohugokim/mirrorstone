@@ -47,10 +47,30 @@ out="$(MIRRORSTONE_ATTACH_MAP="$A/map1" nat_dir "$DD" 'e ![[pixel.png]] x')"
 assert_contains "$out" '"pixel.png"' '12 attach: no rewrite without VAULT_ROOT'
 assert_not_contains "$out" 'Attachments' '12 attach: index ignored without VAULT_ROOT'
 
-# a target with a "/" is the author being explicit — never second-guessed
+# v1.4.1 — a PATHED target (`![[Attachments/x.png]]`) is Obsidian's "Absolute
+# path in vault" link format: vault-root-relative there, doc-relative here, so it
+# used to FATAL the render. It is still read doc-relative FIRST; the vault-root
+# fallback only applies when that misses and the file is really at the root.
 out="$(MIRRORSTONE_VAULT_ROOT="$V" MIRRORSTONE_ATTACH_MAP="$A/map1" nat_dir "$DD" 'e ![[Attachments/pixel.png]] x')"
-assert_contains "$out" '"Attachments/pixel.png"' '12 attach: pathed src kept verbatim'
-assert_not_contains "$out" '../../Attachments' '12 attach: pathed src never rewritten'
+assert_contains "$out" '"../../Attachments/pixel.png"' \
+  '12 attach: pathed src falls back to the vault root when doc-relative misses'
+# doc-relative still wins: the same pathed target with a file beside the note
+mkdir -p "$DD/Attachments"; cp "$IMG" "$DD/Attachments/pixel.png"
+out="$(MIRRORSTONE_VAULT_ROOT="$V" MIRRORSTONE_ATTACH_MAP="$A/map1" nat_dir "$DD" 'e ![[Attachments/pixel.png]] x')"
+assert_contains "$out" '"Attachments/pixel.png"' '12 attach: pathed src reads doc-relative first'
+assert_not_contains "$out" '../../Attachments' '12 attach: doc-relative pathed src is not re-rooted'
+rm -rf "$DD/Attachments"
+# nowhere at all: left verbatim, so the render fails exactly as it did before
+out="$(MIRRORSTONE_VAULT_ROOT="$V" MIRRORSTONE_ATTACH_MAP="$A/map1" nat_dir "$DD" 'e ![[Nope/pixel.png]] x')"
+assert_contains "$out" '"Nope/pixel.png"' '12 attach: pathed src resolving nowhere is left verbatim'
+# a `..` component is refused rather than re-rooted (the load_attach invariant:
+# no rewritten #image() may climb out of the render root)
+out="$(MIRRORSTONE_VAULT_ROOT="$V" MIRRORSTONE_ATTACH_MAP="$A/map1" nat_dir "$DD" 'e ![[../../Attachments/pixel.png]] x')"
+assert_not_contains "$out" '../../../' '12 attach: a .. component is never re-rooted'
+# a LEADING "/" is already root-relative for typst (--root is the vault), so it
+# renders untouched — no probe, no rewrite
+out="$(MIRRORSTONE_VAULT_ROOT="$V" MIRRORSTONE_ATTACH_MAP="$A/map1" nat_dir "$DD" 'e ![[/Attachments/pixel.png]] x')"
+assert_contains "$out" '"/Attachments/pixel.png"' '12 attach: leading-/ target kept verbatim (typst root-relative)'
 
 # a file beside the note wins over the index (Obsidian picks it too)
 cp "$IMG" "$DD/pixel.png"
@@ -229,6 +249,18 @@ cat > "$L/vault/Sub/n.md" <<'ATTLINT'
 ![[Attachments/pixel.png]]
 
 ![[somenote]]
+
+![[/Attachments/pixel.png]]
+
+![](ghost.png)
+
+![](beside.png)
+
+![](pixel.png)
+
+![alt](https://example.com/r.png)
+
+![[https://example.com/r.png]]
 ATTLINT
 out="$("$ROOT/mirrorstone" --lint --json "$L/vault/Sub/n.md")"
 assert_contains "$out" '"code":"embed-unresolved"' '12 lint: unresolved image embed warned'
@@ -237,10 +269,30 @@ assert_contains "$out" '"line":5' '12 lint: vault-only embed warns without VAULT
 assert_contains "$out" '"line":7' '12 lint: missing embed warns'
 assert_not_contains "$out" '"line":3' '12 lint: doc-relative existing embed not flagged'
 assert_contains "$out" '"code":"embed-note"' '12 lint: note transclusion still hinted'
+assert_contains "$out" '"line":9' '12 lint: a pathed embed warns when no vault root reached lint'
+assert_contains "$out" '"line":13' '12 lint: a leading-/ embed warns when the render root is the doc dir'
+# v1.4.1 — markdown-syntax images are scanned too (they were invisible to lint
+# yet just as FATAL in the render as a wikilink embed)
+assert_contains "$out" '"line":15' '12 lint: missing markdown-syntax image warned'
+assert_not_contains "$out" '"line":17' '12 lint: resolving markdown-syntax image not flagged'
+assert_contains "$out" '"line":19' '12 lint: vault-only markdown-syntax image warned'
+# v1.4.1 — remote images: BOTH syntaxes, and neither is a bare-url finding
+assert_contains "$out" '"code":"image-remote"' '12 lint: remote image warned'
+assert_contains "$out" '"line":21' '12 lint: markdown-syntax remote image warned'
+assert_contains "$out" '"line":23' '12 lint: wikilink-syntax remote image warned'
+assert_contains "$out" 'typst cannot fetch URLs' '12 lint: image-remote message names the cause'
+assert_not_contains "$out" 'bare-url' '12 lint: a url inside [[…]] is not a bare-url finding'
 out="$(TMPDIR="$L" MIRRORSTONE_VAULT_ROOT="$L/vault" "$ROOT/mirrorstone" --lint --json "$L/vault/Sub/n.md")"
 assert_not_contains "$out" '"line":5' '12 lint: embed resolved via the vault index is not flagged'
 assert_contains "$out" '"line":7' '12 lint: a genuinely missing embed still warns under VAULT_ROOT'
-assert_contains "$out" '"line":9' '12 lint: an explicit path that fails doc-relative warns (never rewritten)'
+# v1.4.1 — a pathed embed now falls back to the vault root, and a leading-/ one
+# is root-relative for typst; both resolve, so neither may be warned about
+assert_not_contains "$out" '"line":9' '12 lint: a pathed embed resolving vault-relatively is not flagged'
+assert_not_contains "$out" '"line":13' '12 lint: a leading-/ embed under VAULT_ROOT is not flagged'
+# …but a MARKDOWN-syntax image is not vault-resolved by the render, so one that
+# only the index could find is still fatal, and the message must say so
+assert_contains "$out" '"line":19' '12 lint: vault-only markdown image still warns under VAULT_ROOT'
+assert_contains "$out" 'not resolved vault-wide' '12 lint: message names the markdown-syntax divergence'
 n="$(find "$L" -maxdepth 1 -name 'mirrorstone_lmap.*' 2>/dev/null | wc -l | tr -d ' ')"
 [ "${n:-1}" -eq 0 ] && ok '12 lint: index temp removed on exit' \
                     || bad '12 lint: index temp leak' "$n mirrorstone_lmap.* left"
@@ -248,15 +300,43 @@ n="$(find "$L" -maxdepth 1 -name 'mirrorstone_lmap.*' 2>/dev/null | wc -l | tr -
 printf '# X\n\n![[ghost.png]]\n' > "$L/away.md"
 out="$(MIRRORSTONE_VAULT_ROOT="$L/vault" "$ROOT/mirrorstone" --lint --json "$L/away.md")"
 assert_contains "$out" '"code":"embed-unresolved"' '12 lint: index not applied to a note outside the vault'
-# A size pipe escaped for a table cell (`![[x.png\|120]]`) keeps its backslash
-# on the target in pandoc's reader, so the RENDERER fails the image-extension
-# test and degrades the embed to a link — it never reaches typst as an image.
-# The lint must describe that, not claim the render will fail.
+# ── v1.4.1: a size pipe ESCAPED for a table cell (`![[x.png\|120]]`) ──
+# A `|` inside a pipe-table cell must be written `\|`, and the reader hands the
+# backslash on to the TARGET (`pixel.png\`), which used to fail the image-
+# extension test — so the one place the escape is mandatory was the one place a
+# sized embed degraded to "!" + link garbage. The filter strips a trailing
+# backslash before the test now, and the lint strips it too so the two agree.
 printf '# T\n\n| a | b |\n|---|---|\n| x | ![[beside.png\\|120]] |\n' > "$L/vault/Sub/tbl.md"
 out="$("$ROOT/mirrorstone" --lint --json "$L/vault/Sub/tbl.md")"
-assert_not_contains "$out" 'embed-unresolved' '12 lint: table-escaped size pipe is not reported as unresolved'
-assert_contains "$out" 'embed-note' '12 lint: table-escaped size pipe reported as a degrading embed'
+assert_not_contains "$out" 'embed-unresolved' '12 lint: table-escaped size pipe resolves (not unresolved)'
+assert_not_contains "$out" 'embed-note' '12 lint: table-escaped size pipe is an image, not a transclusion'
+printf '# T\n\n| a | b |\n|---|---|\n| x | ![[ghost.png\\|120]] |\n' > "$L/vault/Sub/tbl2.md"
+out="$("$ROOT/mirrorstone" --lint --json "$L/vault/Sub/tbl2.md")"
+assert_contains "$out" 'embed-unresolved' '12 lint: table-escaped size pipe on a MISSING image warns'
 out="$(MIRRORSTONE_VAULT_ROOT="$L/vault" nat_dir "$L/vault/Sub" '| a |
 |---|
 | ![[beside.png\|120]] |')"
-assert_not_contains "$out" 'Image' '12 attach: table-escaped size pipe degrades in the renderer too (lint agrees)'
+assert_contains "$out" 'Image' '12 attach: table-escaped size pipe is a real Image in the renderer'
+assert_contains "$out" '"beside.png"' '12 attach: the trailing backslash is stripped from the src'
+assert_contains "$out" '120px' '12 attach: the escaped size pipe still sets the width'
+
+# …and the width reaches the typst SOURCE as a real dimension: pandoc's typst
+# writer converts px at 96 dpi, so |120 is `width: 1.25in`. A successful render
+# deletes the generated source, so the writer is asked directly.
+typ_dir() {  # typ_dir DOCDIR MARKDOWN  → typst source after the filter
+  printf '%s' "$2" | pandoc --from="$FROM" --lua-filter="$FILTER" \
+    -M mirrorstonefile=T -M mirrorstonedir="$1" -t typst 2>&1
+}
+out="$(MIRRORSTONE_VAULT_ROOT="$L/vault" typ_dir "$L/vault/Sub" '| a | b |
+|---|---|
+| x | ![[beside.png\|120]] |')"
+assert_contains "$out" 'width: 1.25in' '12 attach: |120 becomes width: 1.25in in the typst source'
+assert_contains "$out" 'image("beside.png"' '12 attach: the table cell holds a real #image()'
+
+# …and end to end, through the real CLI, with the file in the vault Attachments/
+printf '# T\n\n| a | b |\n|---|---|\n| x | ![[pixel.png\\|120]] |\n' > "$E/vault/Reference/Guides/tbl.md"
+MIRRORSTONE_VAULT_ROOT="$E/vault" MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 \
+  MIRRORSTONE_QUIET=1 MIRRORSTONE_LOG="$E/l8" "$ROOT/mirrorstone" "$E/vault/Reference/Guides/tbl.md" >/dev/null 2>&1
+[ -s "$E/vault/Reference/Guides/tbl.pdf" ] \
+  && ok '12 attach e2e: a table cell with an escaped size pipe renders' \
+  || bad '12 attach e2e: escaped size pipe' 'no tbl.pdf'

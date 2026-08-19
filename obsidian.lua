@@ -109,10 +109,113 @@ local function strip_display_hashes(content)
   return content
 end
 
+-- ── Same-note anchors [[#heading]] (v1.4.1) ──
+-- Handing a leading-`#` target straight to pandoc used to FATAL the whole
+-- render under MIRRORSTONE_VAULT_ROOT. pandoc's typst writer reads such a
+-- target as a LABEL REFERENCE (`#link(<anchor>)`, or `#link(label("has
+-- space"))` when the text is not a bare identifier) — but a heading carries
+-- pandoc's SLUG identifier (`## Real Heading` → `<real-heading>`), so the raw
+-- anchor text can never match any label and typst aborts with "label does not
+-- exist in the document".
+--
+-- So: collect the headings' OWN identifiers in a doc-level pass ahead of the
+-- wikilink pass (never reimplement pandoc's slug algorithm — the identifier is
+-- right there on the node), key them by lowercased heading text (Obsidian
+-- matches anchors case-insensitively), and rewrite a matching anchor to
+-- `#<identifier>` so pandoc emits a WORKING internal link. Anything that does
+-- not match degrades to the styled dead-link form (target "."), which can never
+-- fatal. `[[note#heading]]` is NOT affected: it carries no leading `#`, so the
+-- writer emits a plain string URL.
+local ANCHORS = {}
+
+-- …and the identifiers THEMSELVES, for the other half of the same bug: a PLAIN
+-- markdown intra-doc link `[text](#anchor)` (v1.4.1 fix round). That form carries
+-- no "wikilink" class, so the pass below used to leave it completely alone and the
+-- raw fragment reached the writer — which emits `#link(<anchor>)`, or
+-- `#link(label("has space"))` once the fragment is not a bare identifier, and
+-- typst aborts the document when no such label exists. GitHub-style tables of
+-- contents are the guaranteed-fatal case: pandoc strips a leading digit run, so
+-- `## 1. Optimizer` gets the identifier `optimizer` while every hand-written or
+-- GitHub-generated TOC points at `#1-optimizer`.
+--
+-- Whitelisted node types, not a generic attr walk: the typst writer emits a label
+-- only where typst can carry one. A CodeBlock's, an Image's or a Link's pandoc
+-- identifier is silently DROPPED (verified on pandoc 3.10.2 + typst 0.13), so
+-- recording those would "keep" a target that still fatals — exactly what the
+-- guard exists to prevent.
+local IDS = {}
+local function record_id(el)
+  if el.identifier ~= "" then IDS[el.identifier] = true end
+  return nil
+end
+
+-- `## 한글 제목` → "한글 제목"; the first heading of a given text wins, which is
+-- what Obsidian links to when a note repeats a heading (pandoc disambiguates
+-- the later ones as `-1`, `-2`, … and those stay reachable by nothing).
+local anchor_filter = {
+  Header = function(h)
+    record_id(h)
+    if h.identifier == "" then return nil end
+    local key = pandoc.utils.stringify(h.content):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if key ~= "" and ANCHORS[key] == nil then ANCHORS[key] = h.identifier end
+    return nil
+  end,
+  Div = record_id, Span = record_id, Table = record_id, Figure = record_id,
+}
+
+-- Obsidian's nested-heading path `[[#Parent#Child]]` points at Child, so match
+-- on the FINAL segment; that also makes `[[###deep]]` resolve to "deep".
+local function resolve_anchor(target)
+  local text = target:match("[^#]*$"):gsub("^%s+", ""):gsub("%s+$", "")
+  if text == "" then return nil end
+  local id = ANCHORS[text:lower()]
+  return id and ("#" .. id) or nil
+end
+
+-- `[t](#a%20b)` reaches us percent-ENCODED (pandoc encodes the destination it
+-- read, and its typst writer decodes again on the way out), while `[t](#한글-제목)`
+-- reaches us raw — so a fragment must be matched in BOTH spellings. Lua strings
+-- are byte strings, which makes the decode exact for UTF-8 too.
+local function pct_decode(s)
+  return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+local function link_target(target)
+  -- A wikilink inside a pipe-table cell must escape its `|`, and the reader
+  -- leaves that backslash ON THE TARGET (`[[#Real Heading\|see]]` →
+  -- `#Real Heading\`, `[[Note\|disp]]` → `Note\`) — so the anchor missed every
+  -- heading and a note link named a path that cannot exist. No legitimate target
+  -- ends in a backslash, so strip it here, before the tests below: one place
+  -- covers anchors, note links and the degraded-embed link alike. (image_embed
+  -- strips separately — it needs a clean src for the extension test.)
+  target = (target:gsub("\\+$", ""))
+  -- An EMPTY target (`[[|display]]`, `![[|300]]`) is degenerate but easy to
+  -- type, and typst rejects `#link("")` outright, so one such typo used to cost
+  -- the whole PDF. Only under a vault root: the neutralizing fallback below
+  -- treats "" as a target worth keeping, because in Lua it is truthy.
+  if target == "" then return "." end
+  if target:sub(1, 1) == "#" then return resolve_anchor(target) or "." end
+  return VAULT_ROOT and target or "."
+end
+
 local function wikilink_link(el)
-  if not el.classes:includes("wikilink") then return nil end
+  if not el.classes:includes("wikilink") then
+    -- A plain markdown `[text](#anchor)`. Unlike a wikilink this is an explicit
+    -- IDENTIFIER reference, not heading text, so it is matched exactly against
+    -- the identifiers the document really emits — no case folding, no slug
+    -- guessing. A miss degrades to the dead-link form, which cannot fatal;
+    -- keeping it would hand the writer a label that does not exist.
+    if el.target:sub(1, 1) == "#" then
+      local frag = el.target:sub(2)
+      if not (IDS[frag] or IDS[pct_decode(frag)]) then
+        el.target = "."
+        return el
+      end
+    end
+    return nil
+  end
   el.content = strip_display_hashes(el.content)
-  el.target = VAULT_ROOT and el.target or "."
+  el.target = link_target(el.target)
   return el
 end
 
@@ -137,7 +240,8 @@ local IMG_EXT = {
 -- relative-path` file and names it in MIRRORSTONE_ATTACH_MAP, and passes the
 -- document's own directory as the `mirrorstonedir` metadata key. Both are
 -- consulted lazily: a note whose embeds all resolve doc-relative never opens
--- the map.
+-- the map. (v1.4.1 adds the second half of Obsidian parity here: an explicitly
+-- PATHED target that misses doc-relative is retried against the vault root.)
 local DOC_DIR = nil
 local ATTACH, ATTACH_LOADED = nil, false
 
@@ -199,20 +303,76 @@ local function doc_relative(rel)
 end
 
 local function resolve_attachment(src)
-  -- A src containing "/" is the author being EXPLICIT about the path — that is
-  -- never second-guessed, so `![[Attachments/x.png]]` stays doc-relative.
-  if not (VAULT_ROOT and DOC_DIR) or src:find("/", 1, true) then return src end
+  if not (VAULT_ROOT and DOC_DIR) then return src end
+  -- A leading "/" already IS root-relative for typst, and `typst --root` is the
+  -- vault whenever the note lives inside it — so `![[/Attachments/x.png]]`
+  -- (Obsidian's absolute-in-vault form) resolves with no help from us.
+  if src:sub(1, 1) == "/" then return src end
   -- A file beside the note wins; that is what Obsidian picks too.
   local probe = io.open(DOC_DIR .. "/" .. src, "r")
   if probe then probe:close(); return src end
+  -- A src containing "/" is the author being EXPLICIT about the path, and it is
+  -- read relative to the NOTE first (the probe above). v1.4.1: Obsidian's
+  -- "Absolute path in vault" link format writes exactly such a target
+  -- (`![[Attachments/x.png]]`) meaning VAULT-relative, which used to FATAL the
+  -- render — so when the doc-relative reading misses and the file does exist at
+  -- the vault root, fall back to that. A `..` component is refused rather than
+  -- resolved: the same invariant load_attach() enforces (no #image() may climb
+  -- out of the render root), and a doc-relative `![[../x.png]]` that really
+  -- exists was already accepted by the probe above.
+  if src:find("/", 1, true) then
+    if ("/" .. src .. "/"):find("/%.%./") then return src end
+    local vprobe = io.open(VAULT_ROOT .. "/" .. src, "r")
+    if not vprobe then return src end
+    vprobe:close()
+    return doc_relative(src) or src
+  end
   if not ATTACH_LOADED then load_attach() end
   local rel = ATTACH and ATTACH[src]
   if not rel then return src end   -- unknown basename: leave it, fail as before
   return doc_relative(rel) or src
 end
 
-local function wikilink_image(el)
+-- ── Remote images (v1.4.1) ──
+-- typst has no network access: `#image("https://…")` FATALs the whole render,
+-- and BOTH syntaxes hit it — `![alt](https://…/a.png)` and `![[https://…]]`.
+-- Degrade to a Link, which keeps the URL in the PDF (clickable) instead of
+-- losing the document. The marker class lets the Figure pass below unwrap an
+-- implicit figure whose image just became a link (its caption was copied from
+-- the alt text at READ time and would otherwise print as "Figure N: alt").
+local function is_remote(src) return src:match("^%a[%w+.%-]*://") ~= nil end
+
+local function remote_link(el)
+  local alt = pandoc.utils.stringify(el.caption)
+  local text = nil
+  -- Obsidian keeps an image SIZE in the alt slot — `![250](url)`,
+  -- `![Engelbart|100](url)`, `![[url|300x200]]` — and a size is not alt text, so
+  -- it must never become the VISIBLE link text. The pipe form keeps its head.
+  local head, size = alt:match("^(.*)|(%d+x?%d*)$")
+  if size then
+    if head ~= "" then text = pandoc.Inlines({ pandoc.Str(head) }) end
+  elseif alt:match("^%d+$") or alt:match("^%d+x%d+$") then
+    text = nil
+  -- A pipe-less ![[url]] embed's display text IS the url; that is not a caption
+  -- the author wrote, so it reads as "no alt text" here.
+  elseif alt ~= "" and alt ~= el.src then
+    text = el.caption   -- kept as inlines: real alt text may carry emphasis
+  end
+  local link = pandoc.Link(text or pandoc.Inlines({ pandoc.Str(el.src) }), el.src)
+  link.classes = pandoc.List({ "remote-image" })
+  return link
+end
+
+local function image_embed(el)
+  -- Remote FIRST: a markdown-syntax image carries no "wikilink" class, so this
+  -- must sit ahead of the class test to cover both syntaxes.
+  if is_remote(el.src) then return remote_link(el) end
   if not el.classes:includes("wikilink") then return nil end
+  -- A size pipe escaped for a table cell (`![[img.svg\|120]]`) reaches the
+  -- reader with the backslash still ON the target, so the extension test below
+  -- used to fail and a perfectly good sized image degraded to "!" + link
+  -- garbage. Strip it before the test; the caption is already just "120".
+  el.src = (el.src:gsub("\\+$", ""))
   local ext = el.src:match("%.(%w+)$")
   if ext and IMG_EXT[ext:lower()] then
     -- Obsidian size syntax ![[img|300]] / ![[img|300x200]] arrives as the
@@ -232,7 +392,7 @@ local function wikilink_image(el)
     el.src = resolve_attachment(el.src)
     return el
   end
-  local link = pandoc.Link(strip_display_hashes(el.caption), VAULT_ROOT and el.src or ".")
+  local link = pandoc.Link(strip_display_hashes(el.caption), link_target(el.src))
   link.classes = pandoc.List({ "wikilink" })
   return pandoc.Inlines({ pandoc.Str("!"), link })
 end
@@ -273,7 +433,9 @@ local function rewrite_wikilinks(inlines)
         local bar = inner:find("|", 1, true)
         if bar then disp = inner:sub(bar + 1); target = inner:sub(1, bar - 1)
         else disp = (inner:gsub("^#+", "")); target = inner end
-        local ln = pandoc.Link(pandoc.Inlines({ pandoc.Str(disp) }), VAULT_ROOT and target or ".")
+        -- Same target policy as the Link handler (which never sees these: a Link
+        -- this pass CONSTRUCTS is not re-walked), anchors included.
+        local ln = pandoc.Link(pandoc.Inlines({ pandoc.Str(disp) }), link_target(target))
         ln.classes = pandoc.List({ "wikilink" })
         out:insert(ln)
         pos = e2 + 1
@@ -297,10 +459,16 @@ end
 -- not enough (typst still prints a bare "Figure N:" supplement). Obsidian
 -- shows no caption for ![[img]], so unwrap the Figure back to a paragraph.
 -- Runs after the Image handler (bottom-up), so the class is still present.
+-- v1.4.1: a REMOTE image in that same position is now a Link (see remote_link),
+-- and the Figure wrapper is still holding the caption pandoc copied from the alt
+-- text at read time — unwrap it too, or the degraded link prints inside a
+-- "Figure N: alt" block that was never a figure.
 local function wikilink_figure(fig)
   local c = fig.content[1]
-  if c and (c.t == "Plain" or c.t == "Para") and #c.content == 1
-     and c.content[1].t == "Image" and c.content[1].classes:includes("wikilink") then
+  if not (c and (c.t == "Plain" or c.t == "Para") and #c.content == 1) then return nil end
+  local only = c.content[1]
+  if (only.t == "Image" and only.classes:includes("wikilink"))
+     or (only.t == "Link" and only.classes:includes("remote-image")) then
     return pandoc.Para(c.content)
   end
 end
@@ -308,7 +476,7 @@ end
 local wikilink_filter = {
   Inlines = rewrite_wikilinks,
   Link = wikilink_link,
-  Image = wikilink_image,
+  Image = image_embed,
   Figure = wikilink_figure,
 }
 
@@ -455,5 +623,9 @@ local h1_filter = {
 }
 
 -- meta_filter first: it only captures `mirrorstonedir`, which the wikilink pass
--- needs for vault-wide attachment resolution.
-return { meta_filter, comment_filter, callout_filter, wikilink_filter, zwsp_filter, h1_filter }
+-- needs for vault-wide attachment resolution. anchor_filter likewise runs ahead
+-- of the wikilinks — it needs EVERY heading's identifier recorded before the
+-- first `[[#anchor]]` is rewritten (a filter table applies Meta/Header only
+-- within its own pass, so both must be separate passes; passes run in order).
+return { meta_filter, comment_filter, callout_filter, anchor_filter, wikilink_filter,
+         zwsp_filter, h1_filter }

@@ -72,9 +72,52 @@ out="$("$ROOT/mirrorstone" --prepass "$D/nonl.md")"
 assert_not_contains "$out" 'tags: a' '17 frontmatter: a closing --- at end-of-file terminates (block stripped)'
 out="$("$ROOT/mirrorstone" --lint --json "$D/nonl.md")"
 assert_not_contains "$out" 'frontmatter-kept' '17 frontmatter: and it is real frontmatter, so no hint'
-printf -- '---\ntags: a\n---\nbody\n' > "$D/nonl2.md"
+# a bare URL rather than a ghost embed: this fixture is rendered below too, and
+# an unresolvable embed would fail that render for an unrelated reason.
+printf -- '---\ntags: a\n---\nbody https://example.com here\n' > "$D/nonl2.md"
 out="$("$ROOT/mirrorstone" --prepass "$D/nonl2.md")"
 assert_contains "$out" 'body' '17 frontmatter: the end-of-file terminator did not eat the body of a normal note'
+out="$("$ROOT/mirrorstone" --lint --json "$D/nonl2.md")"
+assert_contains "$out" '"line":4,"col":6,"code":"bare-url"' '17 frontmatter: and that body line is still SCANNED, at its real line'
+
+# ── LINE ACCOUNTING. Skipping the stripped block is arithmetic on the matched
+#    text, and it is the kind of arithmetic that fails silently: one line too
+#    many and the first body line after the closing `---` is never scanned, so
+#    every finding on it disappears with no error anywhere. That is the most
+#    ordinary note shape in a real vault (`---`/`tags: x`/`---`/content), and a
+#    blank line after the closer masks it completely — which is exactly how it
+#    slipped through a green suite once. Assert the LINE NUMBERS, not presence. ──
+printf -- '---\ntags: a\n---\n![[ghost.png]]\n' > "$D/la1.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/la1.md")"
+assert_contains "$out" '"line":4,"col":1,"code":"embed-unresolved"' '17 frontmatter: the line directly after the closing --- is scanned'
+printf -- '---\r\ntags: a\r\n---\r\n![[ghost.png]]\r\n' > "$D/la2.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/la2.md")"
+assert_contains "$out" '"line":4,"col":1,"code":"embed-unresolved"' '17 frontmatter: same for the CRLF spelling of that note'
+printf -- '---\ntags: a\n---\n![[g1.png]]\n![[g2.png]]\n' > "$D/la3.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/la3.md")"
+assert_contains "$out" '"line":4,"col":1,"code":"embed-unresolved"' '17 frontmatter: two-embed variant reports the first at line 4'
+assert_contains "$out" '"line":5,"col":1,"code":"embed-unresolved"' '17 frontmatter: two-embed variant reports the second at line 5'
+printf -- '---\ntags: a\n---\n- [/] custom\n' > "$D/la4.md"
+assert_contains "$("$ROOT/mirrorstone" --lint --json "$D/la4.md")" '"line":4' '17 frontmatter: a non-embed rule on that line fires too'
+printf -- '---\ntags: a\n---\nhttps://example.com bare\n' > "$D/la5.md"
+assert_contains "$("$ROOT/mirrorstone" --lint --json "$D/la5.md")" '"line":4' '17 frontmatter: and so does a hint-severity rule'
+# the count must be EXACT, not merely large enough: a URL inside the frontmatter
+# and another in the body must yield exactly ONE finding, on the body line.
+printf -- '---\nurl: https://in-frontmatter.example\n---\nsee https://in-body.example here\n' > "$D/la6.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/la6.md")"
+assert_contains "$out" '"line":4' '17 frontmatter: the body URL is reported'
+[ "$(printf '%s\n' "$out" | grep -c 'bare-url')" -eq 1 ] \
+  && ok '17 frontmatter: exactly one bare-url — the block is skipped, the body is not' \
+  || bad '17 frontmatter: exact skip width' "$out"
+# and with the closer at end-of-file there is no body, so nothing may be scanned
+# — in particular the block and the closing --- must not be re-read as content.
+printf -- '---\nurl: https://in-frontmatter.example\n---' > "$D/la7.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/la7.md")"
+[ -z "$out" ] && ok '17 frontmatter: an end-of-file block is fully skipped (no ghost scan of the closer)' \
+  || bad '17 frontmatter: EOF block skipped' "$out"
+printf -- '---\nurl: https://in-frontmatter.example\n---\n' > "$D/la8.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/la8.md")"
+[ -z "$out" ] && ok '17 frontmatter: same when the closer carries its newline' || bad '17 frontmatter: closer+newline skipped' "$out"
 printf -- '---   \ntags: a\n---\n\nbody\n' > "$D/openws.md"
 out="$("$ROOT/mirrorstone" --prepass "$D/openws.md")"
 assert_contains "$out" 'tags: a' '17 frontmatter: an opener with trailing whitespace is not exactly --- (kept)'

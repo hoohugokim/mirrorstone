@@ -633,7 +633,15 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
           # (and the first heading after it would be flagged as an interrupt).
           # $start counts the lines the strip consumes: newlines in the match,
           # plus one when the closing `---` ended the FILE and so carried none.
-          my $nl = () = $1 =~ /\n/g; $start = $nl; $start++ unless $1 =~ /\n\z/;
+          # HOLD the match in $m first. A successful match RESETS the capture
+          # variables, and /\n/g has no groups — so testing $1 after counting
+          # through it tests undef, the test is always false, $start is always
+          # one too high, and the first body line after the closing `---` is
+          # never scanned. That silently dropped every finding on that line for
+          # the most ordinary note shape there is (`---`/`tags: x`/`---`/content),
+          # and a blank line after the closer hid it from the suite.
+          my $m = $1;
+          my $nl = () = $m =~ /\n/g; $start = $nl; $start++ unless $m =~ /\n\z/;
         } else {
           $emit->(1, 1, "frontmatter-kept", "hint", "this --- block holds no colon, so the pre-pandoc pass leaves it in place and it renders as ordinary Markdown in the PDF");
         }

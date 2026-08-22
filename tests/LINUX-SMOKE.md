@@ -36,7 +36,7 @@ fc-list | grep -i -E 'pretendard|noto sans cjk kr|dejavu sans' | sort -u   # con
 
 ```bash
 ./install.sh
-mirrorstone --version          # → "Mirrorstone 1.4.1" (must match VERSION in the script)
+mirrorstone --version          # → "Mirrorstone 1.4.2" (must match VERSION in the script)
 command -v mirrorstone         # → ~/.local/bin/mirrorstone (a symlink)
 ```
 
@@ -113,6 +113,35 @@ pdffonts "$D/lat.pdf" | grep -i 'dejavu serif' && echo "MIRRORSTONE_FONT applied
 ```
 
 - [ ] The chosen family appears in `pdffonts` output (font override works)
+
+---
+
+## 5b. v1.4.2 — decode discipline on a Linux filesystem
+
+Linux is the only side that can hold the shapes this release is about: ext4 will
+create a filename whose bytes are not valid UTF-8, while macOS/APFS refuses to
+(`illegal byte sequence`). Everything else here is covered by the automated
+suite on both platforms; these two are Linux-only exposure.
+
+```bash
+# a note under a non-ASCII directory: must lint SILENT and print a real path
+K=$(printf '\355\217\264\353\215\224'); mkdir -p "$D/v/$K"
+cp tests/fixtures/pixel.png "$D/v/$K/pic.png"
+printf '# T\n\n![[pic.png]]\n' > "$D/v/$K/n.md"
+mirrorstone --lint "$D/v/$K/n.md"; echo "rc=$?"     # expect: no output, rc=0
+MIRRORSTONE_VAULT_ROOT="$D/v" mirrorstone --lint "$D/v/$K/n.md"; echo "rc=$?"
+
+# a filename whose BYTES are not valid UTF-8 (ext4 allows it; APFS does not)
+printf 'x\n' > "$D/bad$(printf '\377')name.md"
+mirrorstone --lint "$D/bad$(printf '\377')name.md"; echo "rc=$?"
+```
+
+- [ ] The Korean-directory note lints with **no findings**, `rc=0`, in both modes
+- [ ] Its printed path shows the Korean folder name, not `í´ë`-style mojibake
+- [ ] The invalid-UTF-8 **filename** case reports `66` with a `cannot read` line
+      rather than crashing — a known, documented limitation of `perl -CSA`
+      (`-A` marks such an argument decoded without validating it). Obsidian
+      always writes UTF-8 names, so this shape only arises hand-made.
 
 ---
 

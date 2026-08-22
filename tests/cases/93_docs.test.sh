@@ -49,6 +49,31 @@ assert_not_contains "$(cat "$RM")" 'pandoc percent-encodes' \
 # the changelog header must cover BOTH anchor syntaxes now that both are fixed
 assert_contains "$(cat "$ROOT/mirrorstone")" 'in EITHER syntax' \
   '93 docs: the v1.4.1 changelog covers markdown #-links too'
+# v1.4.2 — the honesty envelope. Every item below is a user-visible contract
+# change (an exit code, a stream, a divergence), so each one is documented.
+assert_contains "$(cat "$RM")" 'invalid-utf8' '93 docs: README documents the invalid-utf8 lint code'
+assert_contains "$(cat "$RM")" 'EX_NOINPUT'   '93 docs: README documents the lint EX_NOINPUT code'
+assert_contains "$(cat "$RM")" 'breaking change' \
+  '93 docs: README flags the lint exit codes as breaking'
+assert_contains "$(cat "$RM")" 'Status lines' \
+  '93 docs: README documents the per-file status lines on stdout'
+assert_contains "$(cat "$RM")" 'timed out after 60 s in the pandoc step' \
+  '93 docs: README quotes the named-timeout wording'
+assert_contains "$(cat "$RM")" 'degraded' \
+  '93 docs: README documents the degraded vault-index notices'
+assert_contains "$(cat "$RM")" '### Frontmatter' '93 docs: README has a frontmatter section'
+assert_contains "$(cat "$RM")" 'spaces at most' \
+  '93 docs: README documents the spaces-only frontmatter anchor'
+assert_contains "$(cat "$RM")" 'A declared divergence' \
+  '93 docs: README declares the empty-frontmatter output change'
+assert_contains "$(cat "$RM")" 'mojibake' \
+  '93 docs: README documents the non-ASCII path fix and its residual'
+assert_not_contains "$(cat "$RM")" 'a rule plus text' \
+  '93 docs: the old frontmatter render prediction is gone from the README'
+assert_contains "$(cat "$ROOT/mirrorstone")" 'the honesty envelope' \
+  '93 docs: the v1.4.2 changelog block is present'
+assert_contains "$(cat "$ROOT/mirrorstone")" 'BREAKING for anyone keying on the old ones' \
+  '93 docs: the changelog flags the lint exit-code break'
 # the version string in the Linux smoke checklist must track VERSION
 V="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$ROOT/mirrorstone")"
 assert_contains "$(cat "$ROOT/tests/LINUX-SMOKE.md")" "Mirrorstone $V" \

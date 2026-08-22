@@ -71,8 +71,52 @@
 #         destination before judging it, skips data: URIs, reads a balanced paren
 #         pair in a destination (Shot(1).png), and stops warning about leading-/
 #         targets while still warning when one carries a `..` component.
+# v1.4.2: "the honesty envelope" — the CLI stops reporting things that are not
+#         so. Nothing here changes what a healthy note renders to; everything
+#         here changes what the CLI SAYS.
+#         DECODE END-STATE. --lint's perl went -CSD → -CSA. Adding -A decodes
+#         @ARGV, which fixes the worst lint defect for a Korean vault: with the
+#         path arriving as BYTES while every embed target came out of the
+#         decoded note as CHARS, the concatenation read the path as Latin-1, so
+#         a note under ANY non-ASCII directory got a false "the render will
+#         fail" for EVERY embed while the render succeeded — and text mode
+#         printed a mojibake path no editor could open. Dropping -D removes the
+#         implicit :utf8 layer, which never validated: lint could DIE (exit 255,
+#         empty JSON for the editor extension) or silently produce a CLEAN
+#         verdict on invalid UTF-8, depending on where the bytes landed —
+#         deterministic per input, invisible either way. Both handles are now
+#         decoded explicitly: the note lossily, with a new finding
+#         (invalid-utf8) naming the undecodable byte offsets and lines, and the
+#         attachment index per record (without that second decode, dropping -D
+#         would have re-broken every Korean attachment name). The pre-pandoc
+#         pass got the same discipline, so a damaged note exports with U+FFFD
+#         instead of failing.
+#         --lint EXIT CODES — BREAKING for anyone keying on the old ones, which
+#         were accidents: 0 = ran (findings in the payload), 64 = usage, 66 =
+#         EX_NOINPUT for anything that is not a readable regular file. Was: 2 on
+#         a missing file, 13 on permission denied (perl errno), 0 WITH AN EMPTY
+#         PAYLOAD on a directory (an affirmative all-clear on a non-document),
+#         and an indefinite HANG on a FIFO. The input is validated in the driver
+#         now, before perl, which is what kills the hang.
+#         FRONTMATTER CLASS FIX. -yaml_metadata_block removes pandoc's YAML
+#         reader from the pipeline, so a leading `---…---` block can no longer
+#         FATAL an export whatever it contains; the pre-pandoc pass is the only
+#         frontmatter authority. Its anchor widens to `(?= *\S)` — SPACES ONLY,
+#         matching Obsidian measured on the same shapes: space-indented is
+#         hidden as Properties, tab-indented is shown as text. The
+#         frontmatter-kept hint no longer predicts a rendering (it used to
+#         promise "a rule plus text" for blocks whose render then died).
+#         STDOUT ENVELOPE. convert_one's status line is printed to stdout on
+#         every path — SUCCESS, both SKIPs, every FAILED — and a timeout names
+#         itself in words. It used to reach only the worker log and a GUI toast,
+#         so a headless caller saw nothing at all, either way.
+#         --convert-one, the internal worker flag, now reports itself as
+#         internal (exit 64) instead of a raw `${VAR:?}` bash abort at exit 1.
+#         A degraded vault index — empty, or lost to a failed mktemp (which
+#         also loses the vault root) — says so on stderr instead of silently
+#         handing back the verdict of a run with no vault at all.
 set -euo pipefail
-VERSION="1.4.1"
+VERSION="1.4.2"
 # Prepend the usual per-user tool dirs so a caller that never sourced a login
 # profile (cron, systemd user units, desktop file managers) still finds the
 # toolchain: Homebrew on macOS, ~/.local/bin (install.sh's symlink target) and

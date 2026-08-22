@@ -793,6 +793,22 @@ if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   fmt="text"
   [[ "${1:-}" == "--json" ]] && { fmt="json"; shift; }
   [[ $# -ge 1 ]] || { echo "Usage: $(basename "$0") --lint [--json] <file.md>" >&2; exit 64; }
+  # ── v1.4.2: the --lint exit-code contract, validated HERE, before perl ──
+  # 0 = lint ran (findings, if any, are in the payload) · 64 = usage
+  # 66 = EX_NOINPUT: the argument is not a readable regular file.
+  # BREAKING, deliberately: the old codes were accidents of whatever perl did.
+  # A missing file leaked errno as 2 and an unreadable one as 13, a DIRECTORY
+  # exited 0 with an empty payload — an affirmative all-clear on something that
+  # is not a document — and a FIFO made perl block in open() forever, so
+  # `--lint` on one never returned at all. Every one of those is now 66, and
+  # the not-a-regular-file test is what kills the hang: perl is never handed a
+  # path it would block on. -e before -f so a dangling symlink says so; -f
+  # follows symlinks, so a link to a real note still lints.
+  if   [[ ! -e "$1" ]]; then echo "mirrorstone: cannot read $1: No such file or directory" >&2; exit 66
+  elif [[ -d "$1" ]];   then echo "mirrorstone: cannot lint $1: is a directory" >&2; exit 66
+  elif [[ ! -f "$1" ]]; then echo "mirrorstone: cannot lint $1: not a regular file" >&2; exit 66
+  elif [[ ! -r "$1" ]]; then echo "mirrorstone: cannot read $1: Permission denied" >&2; exit 66
+  fi
   # v1.4.0: embed-unresolved needs the note's own directory (to probe for a
   # doc-relative attachment) and, when MIRRORSTONE_VAULT_ROOT is exported to the
   # LINT invocation too and the note lives under it, the same vault index the
@@ -802,14 +818,28 @@ if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   # does the same — typst --root IS the vault for a note inside it).
   lintdir="$(cd "$(dirname -- "$1")" 2>/dev/null && pwd)" || lintdir=""
   lintmap=""; lintvault=""
+  # v1.4.2 — this used to be one condition with a single silent `else`, which
+  # conflated three different states: "the note is not under the vault" (fine,
+  # the intended default), "mktemp failed" and "the index came out empty". The
+  # last two degrade the verdict — lint then reports embeds that render fine —
+  # and both were completely silent, which is how a degraded run was
+  # indistinguishable from a healthy one for a whole afternoon (F-11). Split
+  # apart, and each degraded state says so on stderr. Advisory only: stdout and
+  # the exit code are unchanged, exactly as the v1.4.0 out-of-vault warning is.
   if [[ -n "$lintdir" && -n "${MIRRORSTONE_VAULT_ROOT:-}" ]] && lvr="$(cd "$MIRRORSTONE_VAULT_ROOT" 2>/dev/null && pwd)"; then
-    if [[ "$lintdir" == "$lvr" || "$lintdir" == "$lvr"/* ]] && lintmap="$(mktemp "${TMP_BASE%/}/mirrorstone_lmap.XXXXXX" 2>/dev/null)"; then
-      trap 'rm -f "$lintmap"' EXIT INT TERM
-      build_attach_map "$lvr" "$lintmap"
-      lintvault="$lvr"
-    else lintmap=""; fi
+    if [[ "$lintdir" == "$lvr" || "$lintdir" == "$lvr"/* ]]; then
+      if lintmap="$(mktemp "${TMP_BASE%/}/mirrorstone_lmap.XXXXXX" 2>/dev/null)"; then
+        trap 'rm -f "$lintmap"' EXIT INT TERM
+        build_attach_map "$lvr" "$lintmap"
+        lintvault="$lvr"
+        [[ -s "$lintmap" ]] || echo "mirrorstone: warning: the vault attachment index for $lvr is EMPTY (no image files found, or the vault directory could not be listed); a bare ![[image.png]] can only be judged doc-relative, so lint may report embeds that render fine" >&2
+      else
+        lintmap=""
+        echo "mirrorstone: warning: could not create the vault attachment index (mktemp failed under ${TMP_BASE%/}); vault-wide resolution AND vault-root path resolution are both off for this run, so lint may report embeds that render fine" >&2
+      fi
+    fi
   fi
-  lint "$fmt" "$1" "$lintdir" "$lintmap" "$lintvault"
+  lint "$fmt" "$1" "$lintdir" "$lintmap" "$lintvault" || exit 66
   exit 0
 fi
 

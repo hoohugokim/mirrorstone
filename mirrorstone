@@ -103,7 +103,16 @@ esac
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
 # -pandoc_title_block: without it a note OPENING with %%comment%% (or any
 # leading %-line) is parsed as a pandoc title block and silently swallowed.
-PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute-pandoc_title_block"
+# -yaml_metadata_block (v1.4.2): the pre-pandoc pass already strips the
+# frontmatter it recognizes, so pandoc's YAML reader only ever sees the blocks
+# the pass deliberately KEPT — and on those it was a render FATAL, not a
+# fallback: `---`/tab-indented line/`---` gave "Error parsing YAML metadata …
+# mapping values are not allowed in this context" (pandoc exit 64) and the whole
+# note failed to export. Removing the reader is a CLASS fix: any leading
+# `---…---` block that is invalid YAML now renders as ordinary Markdown instead
+# of aborting, including shapes nobody enumerated. Nothing depends on pandoc
+# metadata here (the stylesheet takes its values via -M/-V and --input).
+PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute-pandoc_title_block-yaml_metadata_block"
 
 # ── `--` end-of-options terminator (v1.3.0) ──
 # Every mode below dispatches on a literal $1 (--lint, --prepass, --convert-one,
@@ -160,12 +169,28 @@ run_timeout() {  # run_timeout SECS cmd...
 #     split — so text/list bodies are left attached and stay tight to the title.
 #     FENCE-AWARE: callout syntax shown inside a ``` / ~~~ code block is untouched.
 # An unreadable source dies (exit!=0) rather than silently emitting an empty DST.
+#
+# v1.4.2 — decode discipline. This was `perl -CSD`, so the note arrived through
+# perl's :utf8 layer, which does NOT validate: one invalid byte and the
+# substitutions below either died (the whole render then reported "FAILED
+# (prepass)") or left the string in an undefined state. The bytes are read RAW
+# and decoded EXPLICITLY and LOSSILY now, so a note with damaged bytes still
+# exports, with U+FFFD where the damage is; `--lint` names those bytes
+# (invalid-utf8). @ARGV is deliberately NOT decoded (-A) here: this pass only
+# ever OPENS the paths it is given and never compares them as strings, and the
+# bytes the shell handed us are exactly what the filesystem wants.
 prepass() {  # prepass SRC DST
-  perl -CSD -e '
+  perl -CS -e '
+    use Encode ();
     local $/; open my $fh, "<", $ARGV[0] or die "cannot read $ARGV[0]: $!\n";
-    my $t = <$fh>;
+    binmode $fh;
+    my $t = Encode::decode("UTF-8", scalar(<$fh>) // "", Encode::FB_DEFAULT);
     $t =~ s/^\x{FEFF}//;
-    if ($t =~ /\A---\r?\n(?=\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
+    # v1.4.2 — the anchor was (?=\S). Obsidian parses a SPACE-indented first
+    # line as Properties (hidden) and shows a TAB-indented one as text (YAML
+    # accepts spaces as indentation, never tabs) — measured in Obsidian
+    # 2026-08-22 — so ` *` matches Obsidian on both counts. Mirrored in lint().
+    if ($t =~ /\A---\r?\n(?= *\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
       $t =~ s/\A---\r?\n.*?\r?\n---\r?\n//s;
     }
     my @ls = split /\n/, $t, -1; my @o;
@@ -394,28 +419,105 @@ fi
 #    design: pandoc's markdown reader has no sourcepos, and the editor
 #    extension consuming --json needs real positions. Advisory only — exit 0
 #    even with findings. ──
+#
+# ── v1.4.2 decode end-state: `perl -CSA`, was `perl -CSD` ──
+# -A (ADDED): @ARGV is decoded, so $docdir/$vault are CHAR strings. Without it
+#   they stayed BYTE strings while every embed target came out of the -D-decoded
+#   note carrying the UTF8 flag — even a pure-ASCII target like "pic.png". The
+#   concatenation in $resolves ("$docdir/$t") then upgraded the byte path as
+#   Latin-1, producing a double-encoded path that never exists, so EVERY embed
+#   under a non-ASCII directory (every Korean folder) was reported as "the render
+#   will fail" while the render succeeded. Same flag, same reason, as the -CSDA
+#   comment on build_attach_map above; it was simply never propagated to lint.
+#   It also fixes text-mode output: the path printed with each finding is now
+#   real UTF-8 instead of mojibake, so an editor can open file:line:col.
+# -D (DROPPED): the implicit :utf8 layer on every opened handle. It did not
+#   validate, so an invalid byte in the note either killed the scan outright
+#   (exit 255, and the extension got empty JSON) or slipped through and left the
+#   per-line substitutions below undefined — deterministic per input, and
+#   invisible either way. Both handles are read RAW and decoded explicitly now:
+#   the note lossily, reporting the damage as a finding (invalid-utf8), and the
+#   attachment index per record (dropping -D without that second decode would
+#   make every map key a byte string and break every Korean attachment name —
+#   the exact regression the build_attach_map comment records shipping once).
 lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
-  perl -CSD -e '
+  perl -CSA -e '
+    use Encode ();
     my ($fmt, $file, $docdir, $mapf, $vault) = @ARGV;
     local $/; open my $fh, "<", $file or die "cannot read $file: $!\n";
-    my $t = <$fh>; $t =~ s/^\x{FEFF}//;
+    binmode $fh; my $raw = <$fh> // ""; close $fh;
+    # Decode lossily AND report where it hurt. FB_QUIET returns the decodable
+    # prefix and leaves the remainder in the buffer, so the loop learns the
+    # offset of every bad byte plus its line/col in the text it produces; the
+    # byte is replaced with U+FFFD (what the PDF will show) and scanning goes on.
+    # Positions are tracked incrementally — a binary file must not turn this into
+    # a quadratic scan — and only the first 8 are named, with the full count.
+    my ($t, $nbad, @badu) = ("", 0);
+    { my $buf = $raw; my ($bl, $bs) = (1, 0);
+      while (length $buf) {
+        my $c = Encode::decode("UTF-8", $buf, Encode::FB_QUIET);
+        my $p = -1;
+        while (($p = index($c, "\n", $p + 1)) >= 0) { $bl++; $bs = length($t) + $p + 1 }
+        $t .= $c;
+        last unless length $buf;
+        $nbad++;
+        push @badu, [length($raw) - length($buf), $bl, length($t) - $bs + 1] if @badu < 8;
+        $t .= "\x{FFFD}"; substr($buf, 0, 1) = "";
+      }
+    }
+    $t =~ s/^\x{FEFF}//;
     my @ls = split /\n/, $t, -1;
     my @f;
     my $emit = sub { push @f, [@_] };
+    if ($nbad) {
+      my @o = map { $_->[0] } @badu;
+      my %sl; my @l = grep { !$sl{$_}++ } map { $_->[1] } @badu;
+      $emit->($badu[0][1], $badu[0][2], "invalid-utf8", "warning",
+        "$nbad byte(s) in this file are not valid UTF-8 - each one reads as U+FFFD and prints as a replacement character; byte offset(s) "
+        . join(", ", @o) . (@o < $nbad ? ", ..." : "") . " on line(s) " . join(", ", @l) . (@o < $nbad ? ", ..." : ""));
+    }
     # v1.4.1 — typst has no network access, so a remote image is degraded to a
     # link by the filter rather than FATALing the render. Same scheme test the
     # filter uses (obsidian.lua is_remote).
     my $is_remote = sub { $_[0] =~ m{^[A-Za-z][A-Za-z0-9+.-]*://} ? 1 : 0 };
     my $start = 0;
+    # v1.4.2 — the frontmatter-kept hint used to end "it renders as a rule plus
+    # text". That was an affirmative prediction of a render that FAILED: pandoc
+    # aborted with a YAML parse error on exactly the shapes this branch reports.
+    # -yaml_metadata_block removed the abort, and every message below is derived
+    # from what the kept block does plus Obsidian measured on the same shape
+    # (2026-08-22) — never from a guess about the PDF.
     if ($t =~ /\A---\r?\n/) {
-      if ($t =~ /\A(---\r?\n(?=\S)(.*?)\r?\n---\r?\n)/s && index($2, ":") >= 0) {
-        # the prepass strips this block before rendering — skip it here too,
-        # or its urls/%%/--- lines yield findings on lines the PDF never sees
-        # (and the first heading after it would be flagged as an interrupt).
-        my $nl = () = $1 =~ /\n/g; $start = $nl;
+      if ($t =~ /\A---\r?\n---\r?\n/) {
+        # DECLARED DIVERGENCE (ratified 2026-08-22): Obsidian HIDES an empty
+        # colon-free block (Properties reads it as empty); the export keeps it,
+        # and pandoc reads the pair as a setext heading whose text is "---".
+        $emit->(1, 1, "frontmatter-kept", "hint", "an empty --- block is hidden by Obsidian but kept by the PDF, where the pair reads as a heading - delete it if you do not want it printed");
+      } elsif ($t =~ /\A---\r?\n\t/) {
+        # Measured in Obsidian: a TAB-indented first inner line SHOWS as text,
+        # while a SPACE-indented one is hidden as Properties (YAML accepts spaces
+        # as indentation, never tabs). Keeping this block is fidelity, not
+        # divergence — which is why the widened anchor is spaces-only.
+        $emit->(1, 1, "frontmatter-kept", "hint", "a tab is not YAML indentation, so this --- block is not frontmatter - it stays in the document and renders as ordinary Markdown (Obsidian shows it too)");
+      } elsif ($t =~ /\A(---\r?\n(?= *\S)(.*?)\r?\n---\r?\n)/s) {
+        if (index($2, ":") >= 0) {
+          # the prepass strips this block before rendering — skip it here too,
+          # or its urls/%%/--- lines yield findings on lines the PDF never sees
+          # (and the first heading after it would be flagged as an interrupt).
+          my $nl = () = $1 =~ /\n/g; $start = $nl;
+        } else {
+          $emit->(1, 1, "frontmatter-kept", "hint", "this --- block holds no colon, so the pre-pandoc pass leaves it in place and it renders as ordinary Markdown in the PDF");
+        }
       } else {
-        $emit->(1, 1, "frontmatter-kept", "hint", "frontmatter is NOT hidden here (opener must be directly followed by content and contain a colon) - it renders as a rule plus text");
+        $emit->(1, 1, "frontmatter-kept", "hint", "this --- block is not read as frontmatter (the opener must be followed directly by a line indented with spaces at most, and the block must close with a --- line), so it stays in the document and renders as ordinary Markdown");
       }
+    } elsif ($t =~ /\A((?:[ \t]*\r?\n)+)---\r?\n(?= *\S).*?\r?\n---\r?\n/s) {
+      # The F6 shape: one blank line above an otherwise perfect frontmatter
+      # block. Nothing strips it (both anchors are \A) and Obsidian shows it too
+      # (measured), so the render is faithful — but it is worth saying, because
+      # the author almost certainly meant it to be hidden.
+      my $nl = () = $1 =~ /\n/g;
+      $emit->($nl + 1, 1, "frontmatter-kept", "hint", "this looks like frontmatter, but the blank line above the opening --- disqualifies it - the block stays in the document and renders as ordinary Markdown (Obsidian shows it too); delete the blank line to hide it");
     }
     # v1.4.0 — embed-unresolved. Mirrors the RENDER path (obsidian.lua) in order:
     # a file beside the note wins; then, v1.4.1, a target holding a "/" is retried
@@ -438,7 +540,18 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
           # the outer `local $/` (slurp, for reading the note) is still in
           # effect — restore line mode or the whole index reads as ONE record.
           local $/ = "\n";
-          while (my $l = <$mh>) { chomp $l; my ($b) = split /\t/, $l, 2; $amap->{$b} = 1 if defined $b && length $b; }
+          # v1.4.2 — decode each record EXPLICITLY. -D used to do this silently;
+          # without it the keys would be BYTE strings while every embed target
+          # taken from the note is a CHAR string, so no Korean attachment name
+          # could ever match — the exact regression the -CSDA comment on
+          # build_attach_map records having shipped once. Lossy on purpose: a
+          # filename that will not decode cannot match a decoded target anyway
+          # (and only Linux lets such a name exist — APFS refuses to create one).
+          binmode $mh;
+          while (my $l = <$mh>) {
+            $l = Encode::decode("UTF-8", $l, Encode::FB_DEFAULT);
+            chomp $l; my ($b) = split /\t/, $l, 2; $amap->{$b} = 1 if defined $b && length $b;
+          }
           close $mh;
         }
       }

@@ -324,7 +324,9 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   fi
   tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
   prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
-  local rc=0 tmptyp="" tmpout="" kept=""
+  # v1.4.2 — which step we are in, and its budget, so a timeout can name itself
+  # in words instead of leaving the reader to decode "exit 124".
+  local rc=0 tmptyp="" tmpout="" kept="" stage="pandoc" limit=60
   tmptyp="$(mktemp "$dir/.mirrorstone.XXXXXX")" || { rm -f "$tmpfile"; echo "FAILED (mktemp typ): $f"; return 1; }
   tmpout="$(mktemp "$dir/.mirrorstone-out.XXXXXX")" || { rm -f "$tmpfile" "$tmptyp"; echo "FAILED (mktemp out): $f"; return 1; }
   # v1.3.0: the three temps above are removed on every normal path, but a
@@ -362,6 +364,7 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   # root from the doc dir to the vault so vault-relative images/embeds resolve.
   # Deliberately NOT the default — it widens what a malicious note can #image().
   if (( rc == 0 )); then
+    stage="typst"; limit=120
     run_timeout 120 typst compile --root "${eff_vault:-$dir}" --format pdf \
       --input mirrorstone-font="$FONT" \
       --input mirrorstone-os="$OS_NAME" \
@@ -392,6 +395,13 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   else
     rm -f "$tmpout" 2>/dev/null
     echo "FAILED (exit $rc): $f"
+    # v1.4.2 — 124 is run_timeout's own code (it matches GNU timeout), and it was
+    # the one failure a reader could not act on: no message, no step, no budget.
+    # Named on a SECOND line on purpose — the status line keeps its exact
+    # `FAILED (exit N): FILE` shape, which the parent counts and the editor
+    # extension parses, and the extra line matches neither of the parent's greps
+    # (the same convention the preserved-typst note below already uses).
+    (( rc == 124 )) && echo "timed out after ${limit} s in the ${stage} step"
     [[ -n "$kept" ]] && echo "generated typst kept at $kept (typst's error above refers to it by its previous temp name)"
     return 1
   fi
@@ -400,8 +410,27 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
 # ── worker mode (used by the parallel fan-out in Task 12) ──
 if (( ! OPTS_END )) && [[ "${1:-}" == "--convert-one" ]]; then
   shift
+  # v1.4.2 — this flag is INTERNAL (the parent exports MIRRORSTONE_PAGESETUP
+  # before the xargs fan-out), and typing it by hand used to hit the raw bash
+  # abort `mirrorstone: line NNN: MIRRORSTONE_PAGESETUP: parameter null or not
+  # set`, exit 1 — a code that collides with "the render failed", so a caller
+  # could not tell a crash from a bad note. Say what the flag is; use the usage code.
+  [[ -n "${MIRRORSTONE_PAGESETUP:-}" ]] || { echo "mirrorstone: --convert-one is an internal worker flag set by the parent process; run '$(basename "$0") <file.md>' instead" >&2; exit 64; }
+  [[ $# -ge 1 ]] || { echo "mirrorstone: --convert-one needs a file argument (internal flag)" >&2; exit 64; }
   rc=0
-  status="$(convert_one "$1" "${MIRRORSTONE_PAGESETUP:?}")" || rc=$?  # || guards set -e
+  status="$(convert_one "$1" "$MIRRORSTONE_PAGESETUP")" || rc=$?  # || guards set -e
+  # v1.4.2 — the status block goes to STDOUT on every path (SUCCESS, both SKIPs,
+  # every FAILED, and the named timeout). It used to be captured into this
+  # variable and written ONLY to the worker log, so a headless caller — which is
+  # the entire CLI audience — saw nothing at all, on success and on failure
+  # alike: 0 bytes of stdout AND 0 bytes of stderr for a skipped or unfindable
+  # file, with the outcome sitting in $TMPDIR/mirrorstone_debug.log and a GUI
+  # toast nobody on a terminal can see. It is also how a 405-assertion suite
+  # stayed green over it: nothing asserted on a stream nothing ever wrote to.
+  # Deliberately NOT gated on MIRRORSTONE_QUIET — that variable silences OS
+  # notifications for callers with their own progress UI, and a caller reading
+  # stdout is the opposite case.
+  printf '%s\n' "$status"
   # Non-fatal log write (matches die()'s pattern): a missing/unwritable log dir
   # must never abort the worker under `set -e`.
   printf '%s\n' "$status" >> "${MIRRORSTONE_WORKER_LOG:-$LOGFILE}" 2>/dev/null || true

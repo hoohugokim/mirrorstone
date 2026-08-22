@@ -95,6 +95,38 @@ MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_QUIET=
   MIRRORSTONE_LOG="$D/ulog" "$ROOT/mirrorstone" "$D/u3.md" >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 0 ] && [ -s "$D/u3.pdf" ] && ok '18 utf8: an invalid-UTF-8 note still exports (U+FFFD in the PDF)' \
   || bad '18 utf8: invalid-UTF-8 note exports' "rc=$rc, see $D/ulog"
+# ── the count past the reported 8, and the honesty of the wording. Only the
+#    first 8 positions are located individually; the rest are counted, so the
+#    message says how many follow instead of trailing a "..." off a line list
+#    that may well be complete. ──
+perl -e 'print "# T\n\n"; print "\xff" for 1..30; print "\n"' > "$D/m.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/m.md" 2>/dev/null)"
+assert_contains     "$out" '"30 byte(s) in this file are not valid UTF-8' '18 utf8: the total count is exact past the reported 8'
+assert_contains     "$out" 'the first 8 are at byte offset(s) 5, 6, 7, 8, 9, 10, 11, 12 on line(s) 3, and 22 more follow' \
+  '18 utf8: the message names 8 positions and counts the rest'
+assert_not_contains "$out" ', ...' '18 utf8: no bare ellipsis on the line list'
+
+# ── and it must stay LINEAR. Locating a position costs O(remaining bytes),
+#    because FB_QUIET truncates the buffer in place, so walking a whole damaged
+#    file was quadratic: 38 s on this 2 MB fixture and 3 s on a 232 KB
+#    CP949-encoded note — realistic legacy-Korean input — against 0.33 s and
+#    0.09 s once the walk stops at 8 and the remainder decodes in one pass. The
+#    ceiling is deliberately ~60x the measured time and still ~2x under the
+#    broken figure, so it discriminates without being machine-sensitive.
+_t18_wd() { perl -e 'my $s=shift; my $p=fork; if($p==0){ setpgrp(0,0); exec @ARGV or exit 127 } local $SIG{ALRM}=sub{ kill "TERM",-$p; waitpid $p,0; exit 124 }; alarm $s; waitpid $p,0; exit($?>>8)' "$@"; }
+head -c 2097152 /dev/urandom > "$D/blob.md"
+_t18_wd 20 "$ROOT/mirrorstone" --lint --json "$D/blob.md" >"$D/blob.out" 2>/dev/null; rc=$?
+[ "$rc" -eq 0 ] && ok '18 utf8: a 2 MB damaged file lints in well under 20 s (the walk is not quadratic)' \
+  || bad '18 utf8: invalid-utf8 walk perf' "rc=$rc (124 = exceeded the ceiling)"
+assert_contains "$(head -1 "$D/blob.out")" '"code":"invalid-utf8"' '18 utf8: and it still reports the damage'
+# the bulk count is arithmetic, not a substitution tally (a truncated multi-byte
+# sequence is ONE substitution covering several bytes), so pin it on a fixture
+# whose exact bad-byte count is known by construction: 200 lines x 10 CP949-style
+# double-byte pairs, every byte of which is invalid UTF-8.
+perl -e 'binmode STDOUT; print "# T\n\n"; for (1..200) { print chr(0xB0+($_%20)), chr(0xA1+($_%30)) for 1..10; print "\n" }' > "$D/cp949.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/cp949.md" 2>/dev/null)"
+assert_contains "$out" '"4000 byte(s) in this file are not valid UTF-8' '18 utf8: the bulk count is exact (4000 CP949 bytes)'
+
 # a clean file must gain nothing from any of this
 printf '# T\n\n%s\n' "$KPIC" > "$D/clean.md"
 out="$("$ROOT/mirrorstone" --lint --json "$D/clean.md" 2>/dev/null)"

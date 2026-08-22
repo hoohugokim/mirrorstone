@@ -63,6 +63,20 @@ if [ "$(id -u)" != 0 ]; then
 else
   ok '19 contract: permission-denied case skipped (running as root)'
 fi
+# 70 = EX_SOFTWARE, and it must NOT be 66. The four tests above prove the
+# argument is a readable regular file, so a nonzero from the scanner after that
+# is the scanner failing, not the input — and calling it "not a readable regular
+# file" would be a new lie in the release that exists to remove them. Two
+# deterministic ways in: a perl that cannot start, and a caller that closes the
+# stream early on a note with a large findings payload (SIGPIPE, 141).
+PERL5OPT='-Mno::such::module' "$ROOT/mirrorstone" --lint --json "$D/good.md" >/dev/null 2>"$D/e"; rc=$?
+[ "$rc" -eq 70 ] && ok '19 contract: a scanner that cannot start exits 70, not 66' || bad '19 contract: scanner failure' "rc=$rc (66 = the old lie)"
+assert_contains "$(cat "$D/e")" 'the lint scanner failed' '19 contract: the scanner failure says what failed'
+{ printf '# T\n\n'; i=1; while [ "$i" -le 4000 ]; do printf 'para with ^x^ and ~y~ marks\n'; i=$((i+1)); done; } > "$D/big.md"
+( set -o pipefail; "$ROOT/mirrorstone" --lint --json "$D/big.md" | head -1 >/dev/null ) 2>"$D/e"; rc=$?
+[ "$rc" -eq 70 ] && ok '19 contract: SIGPIPE on a large findings stream exits 70, not 66' || bad '19 contract: SIGPIPE' "rc=$rc"
+assert_contains "$(cat "$D/e")" 'the lint scanner failed' '19 contract: the SIGPIPE case says the scanner failed'
+
 "$ROOT/mirrorstone" --lint >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 64 ] && ok '19 contract: no file argument is a usage error (64)' || bad '19 contract: usage' "rc=$rc"
 "$ROOT/mirrorstone" --lint --json >/dev/null 2>&1; rc=$?

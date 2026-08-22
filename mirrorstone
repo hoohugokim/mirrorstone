@@ -97,15 +97,22 @@
 #         a missing file, 13 on permission denied (perl errno), 0 WITH AN EMPTY
 #         PAYLOAD on a directory (an affirmative all-clear on a non-document),
 #         and an indefinite HANG on a FIFO. The input is validated in the driver
-#         now, before perl, which is what kills the hang.
+#         now, before perl, which is what kills the hang. A scanner that fails
+#         AFTER that validation is 70 (EX_SOFTWARE), never 66 — the input has
+#         already been proven readable, so blaming it would be a fresh lie.
 #         FRONTMATTER CLASS FIX. -yaml_metadata_block removes pandoc's YAML
 #         reader from the pipeline, so a leading `---…---` block can no longer
 #         FATAL an export whatever it contains; the pre-pandoc pass is the only
 #         frontmatter authority. Its anchor widens to `(?= *\S)` — SPACES ONLY,
 #         matching Obsidian measured on the same shapes: space-indented is
-#         hidden as Properties, tab-indented is shown as text. The
+#         hidden as Properties, tab-indented is shown as text. Its TERMINATOR
+#         follows the same authority, "the next line that is exactly ---": a
+#         closing --- that is the file's last byte still terminates (it would
+#         otherwise be the one shape v1.4.2 started SHOWING after v1.4.1 hid
+#         it), and one carrying trailing whitespace does not. The
 #         frontmatter-kept hint no longer predicts a rendering (it used to
-#         promise "a rule plus text" for blocks whose render then died).
+#         promise "a rule plus text" for blocks whose render then died), and
+#         each shape now gets the disqualifier that actually applies to it.
 #         STDOUT ENVELOPE. convert_one's status line is printed to stdout on
 #         every path — SUCCESS, both SKIPs, every FAILED — and a timeout names
 #         itself in words. It used to reach only the worker log and a GUI toast,
@@ -234,8 +241,14 @@ prepass() {  # prepass SRC DST
     # line as Properties (hidden) and shows a TAB-indented one as text (YAML
     # accepts spaces as indentation, never tabs) — measured in Obsidian
     # 2026-08-22 — so ` *` matches Obsidian on both counts. Mirrored in lint().
-    if ($t =~ /\A---\r?\n(?= *\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
-      $t =~ s/\A---\r?\n.*?\r?\n---\r?\n//s;
+    # The TERMINATOR accepts end-of-string as the line end: `\r?(?:\n|\z)`. A
+    # note whose last byte is the closing `---` has a closing line that IS
+    # exactly `---`, which is what Obsidian terminates on, and it was the one
+    # frontmatter shape v1.4.2 would otherwise have started SHOWING after
+    # v1.4.1 hid it. Deliberately NOT `[ \t]*` before the line end: `---   ` is
+    # not exactly `---`, so Obsidian does not terminate on it and neither do we.
+    if ($t =~ /\A---\r?\n(?= *\S)(.*?)\r?\n---\r?(?:\n|\z)/s && index($1, ":") >= 0) {
+      $t =~ s/\A---\r?\n.*?\r?\n---\r?(?:\n|\z)//s;
     }
     my @ls = split /\n/, $t, -1; my @o;
     # Block comments (v1.2.0): PAIRED lines that are exactly `%%` (outside code
@@ -519,23 +532,48 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
     my ($fmt, $file, $docdir, $mapf, $vault) = @ARGV;
     local $/; open my $fh, "<", $file or die "cannot read $file: $!\n";
     binmode $fh; my $raw = <$fh> // ""; close $fh;
-    # Decode lossily AND report where it hurt. FB_QUIET returns the decodable
-    # prefix and leaves the remainder in the buffer, so the loop learns the
-    # offset of every bad byte plus its line/col in the text it produces; the
-    # byte is replaced with U+FFFD (what the PDF will show) and scanning goes on.
-    # Positions are tracked incrementally — a binary file must not turn this into
-    # a quadratic scan — and only the first 8 are named, with the full count.
+    # Decode lossily AND report where it hurt, in TWO phases, because the two
+    # halves want different things: exact positions for the few we report, and a
+    # count for the rest.
+    #
+    # Phase 1 walks with FB_QUIET, which returns the decodable prefix and leaves
+    # the remainder in the buffer — so each step learns the offset of one bad
+    # byte plus its line/col in the text produced so far. Each step also
+    # truncates the buffer and shifts the remainder, i.e. it costs O(remaining):
+    # cheap for a bounded number of steps, QUADRATIC if it ran to the end of a
+    # damaged file. It ran to the end in the first cut of this release and cost
+    # 38 s on a 2 MB binary and 3 s on a 232 KB CP949-encoded note — realistic
+    # legacy-Korean input. So it stops at 8, which is all we ever print.
+    #
+    # Phase 2 decodes everything left in ONE pass and derives the count
+    # arithmetically. Both scans are linear.
     my ($t, $nbad, @badu) = ("", 0);
     { my $buf = $raw; my ($bl, $bs) = (1, 0);
-      while (length $buf) {
+      while (length $buf && @badu < 8) {
         my $c = Encode::decode("UTF-8", $buf, Encode::FB_QUIET);
         my $p = -1;
         while (($p = index($c, "\n", $p + 1)) >= 0) { $bl++; $bs = length($t) + $p + 1 }
         $t .= $c;
         last unless length $buf;
         $nbad++;
-        push @badu, [length($raw) - length($buf), $bl, length($t) - $bs + 1] if @badu < 8;
+        push @badu, [length($raw) - length($buf), $bl, length($t) - $bs + 1];
         $t .= "\x{FFFD}"; substr($buf, 0, 1) = "";
+      }
+      if (length $buf) {
+        # FB_DEFAULT substitutes U+FFFD per malformation, which is not per BYTE
+        # (a truncated multi-byte sequence is one substitution covering several),
+        # so counting the substitutions would undercount. Count the bytes
+        # instead, exactly: every byte of the remainder either belongs to a
+        # sequence that decoded or is one of the bytes a substitution stands in
+        # for, and re-encoding gives the first group back — a U+FFFD the SOURCE
+        # spelled out was three bytes and still is, hence subtracting only the
+        # substituted ones at three bytes each.
+        my $genuine = () = $buf =~ /\xEF\xBF\xBD/g;
+        my $d = Encode::decode("UTF-8", $buf, Encode::FB_DEFAULT);
+        my $subst = (() = $d =~ /\x{FFFD}/g) - $genuine;
+        my $more = length($buf) - (length(Encode::encode("UTF-8", $d)) - 3 * $subst);
+        $nbad += $more if $more > 0;
+        $t .= $d;
       }
     }
     $t =~ s/^\x{FEFF}//;
@@ -545,9 +583,14 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
     if ($nbad) {
       my @o = map { $_->[0] } @badu;
       my %sl; my @l = grep { !$sl{$_}++ } map { $_->[1] } @badu;
+      # No bare ellipsis. Past the 8 we located, we know HOW MANY are left but
+      # not which lines they sit on, so the message says that rather than
+      # trailing a "..." off a line list that may well be complete.
+      my $where = "byte offset(s) " . join(", ", @o) . " on line(s) " . join(", ", @l);
+      $where = "the first " . scalar(@o) . " are at $where, and " . ($nbad - @o) . " more follow"
+        if $nbad > @o;
       $emit->($badu[0][1], $badu[0][2], "invalid-utf8", "warning",
-        "$nbad byte(s) in this file are not valid UTF-8 - each one reads as U+FFFD and prints as a replacement character; byte offset(s) "
-        . join(", ", @o) . (@o < $nbad ? ", ..." : "") . " on line(s) " . join(", ", @l) . (@o < $nbad ? ", ..." : ""));
+        "$nbad byte(s) in this file are not valid UTF-8 - each one reads as U+FFFD and prints as a replacement character; $where");
     }
     # v1.4.1 — typst has no network access, so a remote image is degraded to a
     # link by the filter rather than FATALing the render. Same scheme test the
@@ -560,31 +603,44 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
     # -yaml_metadata_block removed the abort, and every message below is derived
     # from what the kept block does plus Obsidian measured on the same shape
     # (2026-08-22) — never from a guess about the PDF.
-    if ($t =~ /\A---\r?\n/) {
-      if ($t =~ /\A---\r?\n---\r?\n/) {
+    # DETECTION is deliberately wider than the STRIP: `[ \t]*` after the opening
+    # dashes here, never in the prepass. `---   ` is not exactly `---`, so it
+    # must not be stripped — but its output DID change in v1.4.2 (the YAML
+    # reader in pandoc used to swallow such a block), so it needs a hint over
+    # silence. Each branch below names the disqualifier that actually applies to
+    # the shape it matched; the old single message named one reason for all of
+    # them and was therefore wrong for most.
+    if ($t =~ /\A---[ \t]*\r?\n/) {
+      if ($t =~ /\A---[ \t]+\r?\n/) {
+        $emit->(1, 1, "frontmatter-kept", "hint", "the opening line is not exactly --- (it has trailing whitespace), so this block is not frontmatter and renders as ordinary Markdown - Obsidian behavior unverified for this shape; delete the trailing spaces to hide it");
+      } elsif ($t =~ /\A---\r?\n---\r?(?:\n|\z)/) {
         # DECLARED DIVERGENCE (ratified 2026-08-22): Obsidian HIDES an empty
         # colon-free block (Properties reads it as empty); the export keeps it,
         # and pandoc reads the pair as a setext heading whose text is "---".
         $emit->(1, 1, "frontmatter-kept", "hint", "an empty --- block is hidden by Obsidian but kept by the PDF, where the pair reads as a heading - delete it if you do not want it printed");
+      } elsif ($t =~ /\A---\r?\n[ \t]*\r?\n/) {
+        $emit->(1, 1, "frontmatter-kept", "hint", "the opening --- must be followed DIRECTLY by content, and the next line here is blank - so this block is not frontmatter and renders as ordinary Markdown");
       } elsif ($t =~ /\A---\r?\n\t/) {
         # Measured in Obsidian: a TAB-indented first inner line SHOWS as text,
         # while a SPACE-indented one is hidden as Properties (YAML accepts spaces
         # as indentation, never tabs). Keeping this block is fidelity, not
         # divergence — which is why the widened anchor is spaces-only.
         $emit->(1, 1, "frontmatter-kept", "hint", "a tab is not YAML indentation, so this --- block is not frontmatter - it stays in the document and renders as ordinary Markdown (Obsidian shows it too)");
-      } elsif ($t =~ /\A(---\r?\n(?= *\S)(.*?)\r?\n---\r?\n)/s) {
+      } elsif ($t =~ /\A(---\r?\n(?= *\S)(.*?)\r?\n---\r?(?:\n|\z))/s) {
         if (index($2, ":") >= 0) {
           # the prepass strips this block before rendering — skip it here too,
           # or its urls/%%/--- lines yield findings on lines the PDF never sees
           # (and the first heading after it would be flagged as an interrupt).
-          my $nl = () = $1 =~ /\n/g; $start = $nl;
+          # $start counts the lines the strip consumes: newlines in the match,
+          # plus one when the closing `---` ended the FILE and so carried none.
+          my $nl = () = $1 =~ /\n/g; $start = $nl; $start++ unless $1 =~ /\n\z/;
         } else {
           $emit->(1, 1, "frontmatter-kept", "hint", "this --- block holds no colon, so the pre-pandoc pass leaves it in place and it renders as ordinary Markdown in the PDF");
         }
       } else {
-        $emit->(1, 1, "frontmatter-kept", "hint", "this --- block is not read as frontmatter (the opener must be followed directly by a line indented with spaces at most, and the block must close with a --- line), so it stays in the document and renders as ordinary Markdown");
+        $emit->(1, 1, "frontmatter-kept", "hint", "no line that is exactly --- closes this block (a closing line with trailing whitespace or indentation does not count), so it is not frontmatter and renders as ordinary Markdown");
       }
-    } elsif ($t =~ /\A((?:[ \t]*\r?\n)+)---\r?\n(?= *\S).*?\r?\n---\r?\n/s) {
+    } elsif ($t =~ /\A((?:[ \t]*\r?\n)+)---\r?\n(?= *\S).*?\r?\n---\r?(?:\n|\z)/s) {
       # The F6 shape: one blank line above an otherwise perfect frontmatter
       # block. Nothing strips it (both anchors are \A) and Obsidian shows it too
       # (measured), so the render is faithful — but it is worth saying, because
@@ -883,7 +939,15 @@ if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
       fi
     fi
   fi
-  lint "$fmt" "$1" "$lintdir" "$lintmap" "$lintvault" || exit 66
+  # 70 = EX_SOFTWARE, not 66. The four tests above already PROVED the argument is
+  # a readable regular file, so anything nonzero from here is the scanner
+  # failing, not the input: a perl that cannot start (PERL5OPT naming a missing
+  # module), or SIGPIPE when the caller closes the stream early
+  # (`--lint --json big.md | head -1`, which is 141 and easy to hit on a note
+  # with a large findings stream). Reporting either as "not a readable regular
+  # file" is exactly the class of lie this release exists to remove.
+  lint "$fmt" "$1" "$lintdir" "$lintmap" "$lintvault" \
+    || { lrc=$?; echo "mirrorstone: the lint scanner failed (exit $lrc)" >&2; exit 70; }
   exit 0
 fi
 

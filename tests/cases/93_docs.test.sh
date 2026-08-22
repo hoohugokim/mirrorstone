@@ -66,6 +66,14 @@ assert_contains "$(cat "$RM")" 'spaces at most' \
   '93 docs: README documents the spaces-only frontmatter anchor'
 assert_contains "$(cat "$RM")" 'A declared divergence' \
   '93 docs: README declares the empty-frontmatter output change'
+assert_contains "$(cat "$RM")" 'EX_SOFTWARE' \
+  '93 docs: README documents the lint scanner-failure code'
+assert_contains "$(cat "$RM")" 'exactly `---`' \
+  '93 docs: README states the exactly-three-dashes terminator rule'
+assert_contains "$(cat "$RM")" 'last byte of the file' \
+  '93 docs: README documents the end-of-file terminator'
+assert_contains "$(cat "$RM")" "Obsidian's own behavior on these two shapes is unverified" \
+  '93 docs: README is honest that the whitespace shapes are unmeasured in Obsidian'
 assert_contains "$(cat "$RM")" 'mojibake' \
   '93 docs: README documents the non-ASCII path fix and its residual'
 assert_not_contains "$(cat "$RM")" 'a rule plus text' \

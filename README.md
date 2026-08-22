@@ -306,6 +306,7 @@ editor integration. Its **exit codes** describe the *input*, not the findings:
 | `0` | lint ran — findings, if any, are in the payload |
 | `64` | usage error (no file argument) |
 | `66` | `EX_NOINPUT`: the argument is not a readable regular file — missing, a directory, a dangling symlink, a FIFO or other non-regular file, or unreadable |
+| `70` | `EX_SOFTWARE`: the input was fine and the **scanner** failed — a `perl` that could not start, or the reader closing the stream early (`… \| head -1`, i.e. `SIGPIPE`). The real code is named on stderr. Never reported as `66`: by that point the input has already been proven readable. |
 
 Since v1.4.2 the argument is validated before the scanner starts. **This is a
 breaking change** for anything keying on the old codes, which were accidents of
@@ -396,11 +397,17 @@ always writes UTF-8, so it only arises hand-made.
 
 The pre-pandoc pass is the only thing that decides what counts as frontmatter,
 and it hides a block only when the opening `---` is followed **directly** by a
-line indented with **spaces at most**, the block closes with `---`, and it
-contains a colon. That matches Obsidian, measured shape by shape: Obsidian
-parses a space-indented first line as Properties and hides it, and shows a
-tab-indented one as body text, because YAML accepts spaces as indentation and
-never tabs.
+line indented with **spaces at most**, the block is closed by a line that is
+**exactly `---`**, and it contains a colon. That matches Obsidian, measured
+shape by shape: Obsidian parses a space-indented first line as Properties and
+hides it, and shows a tab-indented one as body text, because YAML accepts
+spaces as indentation and never tabs.
+
+"Exactly `---`" is Obsidian's own rule and it cuts both ways. A closing `---`
+that is the **last byte of the file** — no trailing newline — is still exactly
+`---`, so it terminates and the block is hidden. A closing (or opening) line
+carrying **trailing whitespace** (`---&nbsp;&nbsp;`) is *not* exactly `---`, so it
+does not terminate and the block stays in the document.
 
 Anything the pass keeps renders as ordinary Markdown. Before v1.4.2 a kept block
 was handed to pandoc's YAML metadata reader, which either swallowed it into a
@@ -410,7 +417,7 @@ exported at all. The reader is out of the pipeline now (`-yaml_metadata_block`),
 which makes any invalid-YAML leading block a rendering question instead of a
 fatal one.
 
-Two consequences worth knowing:
+Consequences worth knowing:
 
 - A block the pass keeps is now **visible** in the PDF where it used to become
   invisible metadata — typically as a small table, since `---` lines around a
@@ -419,6 +426,13 @@ Two consequences worth knowing:
   followed by `---`) is hidden by Obsidian as empty Properties, but the export
   keeps it, where the pair reads as a heading. `--lint` says so
   (`frontmatter-kept`); delete the block if you do not want it printed.
+- **Two declared changes from the trailing-whitespace rule.** A block whose
+  opening or closing `---` carries trailing spaces used to be swallowed by
+  pandoc's YAML reader and vanish; it is now kept and printed. Keeping it is
+  what the "exactly `---`" rule requires, and `--lint` names the offending line
+  — but **Obsidian's own behavior on these two shapes is unverified**, so this
+  is a fidelity-motivated change, not a measured match. Delete the trailing
+  spaces and the block is hidden as usual.
 
 ### Environment overrides
 

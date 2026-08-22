@@ -101,5 +101,6 @@ assert_not_contains "$(cat "$D/err")" 'parameter null or not set' '81 cli: the r
 src="$(cat "$MS")"
 assert_contains "$src" 'timed out after ${limit} s in the ${stage} step' '81 cli: the timeout names its budget and its step'
 assert_contains "$src" '(( rc == 124 ))' '81 cli: the timeout branch keys on run_timeout own code'
+assert_contains "$src" 'stage="pandoc" limit=60'  '81 cli: the pandoc step sets its own stage and budget'
 assert_contains "$src" 'stage="typst"; limit=120' '81 cli: the typst step sets its own stage and budget'
 rm -f "$D"/*.pdf; rm -rf "$D"

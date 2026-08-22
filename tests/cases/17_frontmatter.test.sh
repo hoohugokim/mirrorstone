@@ -61,6 +61,32 @@ printf '\n---\nkey: value\n---\n\nbody\n' > "$D/blank.md"
 out="$("$ROOT/mirrorstone" --prepass "$D/blank.md")"
 assert_contains "$out" 'key: value' '17 frontmatter: blank line above disqualifies the block (kept)'
 
+# ── THE TERMINATOR. Obsidian ends frontmatter at "the next line that is exactly
+#    ---", so a note whose last byte is that closing --- has a valid terminator
+#    and a closing line with trailing whitespace does not. The strip follows both
+#    halves of that rule: `\r?(?:\n|\z)` for end-of-file, and deliberately no
+#    `[ \t]*`. Without the first half, v1.4.2 would have started SHOWING a block
+#    v1.4.1 hid — a new divergence, not a moved one. ──
+printf -- '---\ntags: a\n---' > "$D/nonl.md"          # closer is the last byte
+out="$("$ROOT/mirrorstone" --prepass "$D/nonl.md")"
+assert_not_contains "$out" 'tags: a' '17 frontmatter: a closing --- at end-of-file terminates (block stripped)'
+out="$("$ROOT/mirrorstone" --lint --json "$D/nonl.md")"
+assert_not_contains "$out" 'frontmatter-kept' '17 frontmatter: and it is real frontmatter, so no hint'
+printf -- '---\ntags: a\n---\nbody\n' > "$D/nonl2.md"
+out="$("$ROOT/mirrorstone" --prepass "$D/nonl2.md")"
+assert_contains "$out" 'body' '17 frontmatter: the end-of-file terminator did not eat the body of a normal note'
+printf -- '---   \ntags: a\n---\n\nbody\n' > "$D/openws.md"
+out="$("$ROOT/mirrorstone" --prepass "$D/openws.md")"
+assert_contains "$out" 'tags: a' '17 frontmatter: an opener with trailing whitespace is not exactly --- (kept)'
+printf -- '---\ntags: a\n---   \n\nbody\n' > "$D/closews.md"
+out="$("$ROOT/mirrorstone" --prepass "$D/closews.md")"
+assert_contains "$out" 'tags: a' '17 frontmatter: a closer with trailing whitespace is not exactly --- (kept)'
+for w in nonl nonl2 openws closews; do
+  MIRRORSTONE_INSTALL_DIR="$ROOT" MIRRORSTONE_SKIP_FONT_CHECK=1 MIRRORSTONE_QUIET=1 \
+    MIRRORSTONE_LOG="$D/log-$w" "$ROOT/mirrorstone" "$D/$w.md" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && ok "17 frontmatter: $w renders" || bad "17 frontmatter: $w renders" "rc=$rc, see $D/log-$w"
+done
+
 # ── the three shapes the class fix RESCUES from a hard render fatal ──
 printf -- '---\n\ta\nb: c\n---\nbody\n'            > "$D/r1.md"   # F10
 printf '\n---\nfoo\nbar: x\n---\nbody\n'           > "$D/r2.md"   # F6
@@ -92,10 +118,29 @@ out="$("$ROOT/mirrorstone" --lint --json "$D/plain.md")"
 assert_not_contains "$out" 'frontmatter-kept' '17 frontmatter: stripped frontmatter yields no hint'
 out="$("$ROOT/mirrorstone" --lint --json "$D/sp.md")"
 assert_not_contains "$out" 'frontmatter-kept' '17 frontmatter: space-indented block is stripped, so no hint'
-# no hint may claim a specific PDF rendering any more (F10's lie)
-for f in tab blank empty nocolon; do
-  assert_not_contains "$("$ROOT/mirrorstone" --lint --json "$D/$f.md")" 'a rule plus text' \
-    "17 frontmatter: $f hint no longer predicts 'a rule plus text'"
+# EVERY hint must name the disqualifier that actually applies to ITS shape. One
+# shared message used to say "the block must close with a --- line" — an
+# affirmatively wrong reason for a block that does close with one, and for the
+# whitespace-opener shape it never even detected.
+out="$("$ROOT/mirrorstone" --lint --json "$D/openws.md")"
+assert_contains "$out" 'the opening line is not exactly ---' '17 frontmatter: whitespace opener gets its own reason'
+assert_contains "$out" 'Obsidian behavior unverified'        '17 frontmatter: and says the Obsidian side is unverified'
+out="$("$ROOT/mirrorstone" --lint --json "$D/closews.md")"
+assert_contains "$out" 'no line that is exactly --- closes this block' '17 frontmatter: whitespace closer gets its own reason'
+printf -- '---\ntags: a\n\nbody\n' > "$D/noclose.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/noclose.md")"
+assert_contains "$out" 'no line that is exactly --- closes this block' '17 frontmatter: an unclosed block gets the closer reason'
+printf -- '---\n\ntags: a\n---\n\nbody\n' > "$D/blankafter.md"
+out="$("$ROOT/mirrorstone" --lint --json "$D/blankafter.md")"
+assert_contains "$out" 'followed DIRECTLY by content' '17 frontmatter: a blank line after the opener gets its own reason'
+# and no hint may claim the wrong disqualifier, or predict a rendering (F10's lie)
+for f in tab blank empty nocolon openws closews blankafter; do
+  out="$("$ROOT/mirrorstone" --lint --json "$D/$f.md")"
+  assert_not_contains "$out" 'a rule plus text' "17 frontmatter: $f hint no longer predicts 'a rule plus text'"
+done
+for f in tab empty blankafter; do
+  assert_not_contains "$("$ROOT/mirrorstone" --lint --json "$D/$f.md")" 'must close with a --- line' \
+    "17 frontmatter: $f hint does not blame the closer"
 done
 
 # THE ONE DECLARED OUTPUT CHANGE (ratified 2026-08-22, item 12a): an empty

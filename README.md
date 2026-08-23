@@ -185,6 +185,15 @@ outcomes, not from the platform's `xargs`):
 | `123` | partial batch — at least one success **and** at least one failure/skip |
 | `64` | usage error (no input files) |
 
+**Status lines** go to **stdout**, one block per input, on every path — `SUCCESS:
+<pdf> (size)`, `SKIP (not found)`, `SKIP (not markdown)`, `FAILED (exit N)`, and
+for a step that ran out of time a second line naming it in words
+(`timed out after 60 s in the pandoc step`).
+Before v1.4.2 they went only to the log and the
+desktop notification, so a headless run printed nothing whether it worked or
+silently skipped every file. `MIRRORSTONE_QUIET` does **not** suppress them: it
+silences OS notifications, and a caller reading stdout is the opposite case.
+
 When the typst compile step fails, the **generated typst source is preserved**
 under `$TMPDIR` as `mirrorstone-failed.XXXXXX.typ`, and its path is printed in
 the failure status line and the log — typst's own error message quotes line
@@ -288,13 +297,29 @@ behavior is byte-for-byte what it was before.
 
 ### Linting
 
-`--lint` is advisory (exit 0 even with findings) and reports `file:line:col
-message [code]`, or newline-delimited JSON with `--json` for editor integration.
+`--lint` is advisory about the *document* (exit 0 even with findings) and reports
+`file:line:col message [code]`, or newline-delimited JSON with `--json` for
+editor integration. Its **exit codes** describe the *input*, not the findings:
+
+| Code | Meaning |
+|---|---|
+| `0` | lint ran — findings, if any, are in the payload |
+| `64` | usage error (no file argument) |
+| `66` | `EX_NOINPUT`: the argument is not a readable regular file — missing, a directory, a dangling symlink, a FIFO or other non-regular file, or unreadable |
+| `70` | `EX_SOFTWARE`: the input was fine and the **scanner** failed — a `perl` that could not start, or the reader closing the stream early (`… \| head -1`, i.e. `SIGPIPE`). The real code is named on stderr. Never reported as `66`: by that point the input has already been proven readable. |
+
+Since v1.4.2 the argument is validated before the scanner starts. **This is a
+breaking change** for anything keying on the old codes, which were accidents of
+whatever perl did: a missing file leaked errno as `2`, an unreadable one as
+`13`, a **directory exited `0` with an empty payload** — an affirmative
+all-clear on something that is not a document — and a FIFO made the scanner
+block in `open()` and never return.
+
 Codes cover Obsidian-dialect divergences (`heading-interrupt`, `quote-interrupt`,
 `task-state-nonstandard`, `embed-note`, `embed-unresolved`, `image-remote`,
 `plugin-block`, `raw-html`, `supsub-dialect`, `bare-url`, `comment-unpaired`,
-`frontmatter-kept`) plus the math macros Obsidian's KaTeX renders and the PDF
-math engine cannot:
+`frontmatter-kept`, `invalid-utf8`) plus the math macros Obsidian's KaTeX renders
+and the PDF math engine cannot:
 
 | Code | What Obsidian shows vs. the PDF |
 |---|---|
@@ -303,6 +328,7 @@ math engine cannot:
 | `math-substack` | `\substack{a \\ b}` mis-renders — the stacked rows collapse into the sub/superscript. |
 | `math-html` | `\htmlClass` / `\htmlId` / `\href` in math — printed as raw TeX text. |
 | `math-color` | `\color{…}` parses, but the color is silently dropped. |
+| `invalid-utf8` | The note holds bytes that are not valid UTF-8. Each one is read as U+FFFD and prints as a replacement character; the finding names how many there are, at which byte offsets, and on which lines. |
 
 Math rules scan inside `$…$` / `$$…$$` spans only, so the same macro in prose, a
 code span, or a fenced block is never flagged. Like every other rule, the
@@ -347,6 +373,66 @@ Note the cost of the index: `--lint` with `MIRRORSTONE_VAULT_ROOT` set rebuilds
 the attachment index on **every invocation** (roughly 0.3 s on a 100k-file vault),
 which is fine for command-line use but not for lint-on-type — a caller wiring
 `--lint` to keystrokes should cache the result itself.
+
+If that index is **degraded**, `--lint` now says so on stderr (advisory only —
+stdout and the exit code are untouched). Two states, both previously silent, and
+both make lint fall back to the verdict of a run with no vault at all — which
+can mean reporting embeds that render perfectly well:
+
+- the index came back **empty** — either the vault holds no image files, or its
+  directory could not be listed;
+- the index could not be **created** (`mktemp` failed under `$TMPDIR`), which
+  also loses vault-root resolution for leading-`/` and "absolute path in vault"
+  targets.
+
+A note whose **directory path** contains non-ASCII characters — any Korean
+folder name — used to get a false `embed-unresolved` for *every* embed while the
+render succeeded, and text mode printed a mojibake path no editor could open.
+Both were one missing decode flag, fixed in v1.4.2. One residual, Linux-only:
+a note whose *filename* bytes are not valid UTF-8 is reported as unreadable
+(`66`) rather than linted. macOS refuses to create such a name and Obsidian
+always writes UTF-8, so it only arises hand-made.
+
+### Frontmatter
+
+The pre-pandoc pass is the only thing that decides what counts as frontmatter,
+and it hides a block only when the opening `---` is followed **directly** by a
+line indented with **spaces at most**, the block is closed by a line that is
+**exactly `---`**, and it contains a colon. That matches Obsidian, measured
+shape by shape: Obsidian parses a space-indented first line as Properties and
+hides it, and shows a tab-indented one as body text, because YAML accepts
+spaces as indentation and never tabs.
+
+"Exactly `---`" is Obsidian's own rule and it cuts both ways. A closing `---`
+that is the **last byte of the file** — no trailing newline — is still exactly
+`---`, so it terminates and the block is hidden. A closing (or opening) line
+carrying **trailing whitespace** (`---&nbsp;&nbsp;`) is *not* exactly `---`, so it
+does not terminate and the block stays in the document.
+
+Anything the pass keeps renders as ordinary Markdown. Before v1.4.2 a kept block
+was handed to pandoc's YAML metadata reader, which either swallowed it into a
+printed document title or **failed the whole export** (`Error parsing YAML
+metadata …`) — so a note starting `---` / tab-indented line / `---` could not be
+exported at all. The reader is out of the pipeline now (`-yaml_metadata_block`),
+which makes any invalid-YAML leading block a rendering question instead of a
+fatal one.
+
+Consequences worth knowing:
+
+- A block the pass keeps is now **visible** in the PDF where it used to become
+  invisible metadata — typically as a small table, since `---` lines around a
+  text line are a pandoc simple table. Obsidian shows those same shapes.
+- **A declared divergence**: an *empty* colon-free block (`---` immediately
+  followed by `---`) is hidden by Obsidian as empty Properties, but the export
+  keeps it, where the pair reads as a heading. `--lint` says so
+  (`frontmatter-kept`); delete the block if you do not want it printed.
+- **Two declared changes from the trailing-whitespace rule.** A block whose
+  opening or closing `---` carries trailing spaces used to be swallowed by
+  pandoc's YAML reader and vanish; it is now kept and printed. Keeping it is
+  what the "exactly `---`" rule requires, and `--lint` names the offending line
+  — but **Obsidian's own behavior on these two shapes is unverified**, so this
+  is a fidelity-motivated change, not a measured match. Delete the trailing
+  spaces and the block is hidden as usual.
 
 ### Environment overrides
 

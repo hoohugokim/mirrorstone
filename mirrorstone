@@ -71,8 +71,59 @@
 #         destination before judging it, skips data: URIs, reads a balanced paren
 #         pair in a destination (Shot(1).png), and stops warning about leading-/
 #         targets while still warning when one carries a `..` component.
+# v1.4.2: "the honesty envelope" — the CLI stops reporting things that are not
+#         so. Nothing here changes what a healthy note renders to; everything
+#         here changes what the CLI SAYS.
+#         DECODE END-STATE. --lint's perl went -CSD → -CSA. Adding -A decodes
+#         @ARGV, which fixes the worst lint defect for a Korean vault: with the
+#         path arriving as BYTES while every embed target came out of the
+#         decoded note as CHARS, the concatenation read the path as Latin-1, so
+#         a note under ANY non-ASCII directory got a false "the render will
+#         fail" for EVERY embed while the render succeeded — and text mode
+#         printed a mojibake path no editor could open. Dropping -D removes the
+#         implicit :utf8 layer, which never validated: lint could DIE (exit 255,
+#         empty JSON for the editor extension) or silently produce a CLEAN
+#         verdict on invalid UTF-8, depending on where the bytes landed —
+#         deterministic per input, invisible either way. Both handles are now
+#         decoded explicitly: the note lossily, with a new finding
+#         (invalid-utf8) naming the undecodable byte offsets and lines, and the
+#         attachment index per record (without that second decode, dropping -D
+#         would have re-broken every Korean attachment name). The pre-pandoc
+#         pass got the same discipline, so a damaged note exports with U+FFFD
+#         instead of failing.
+#         --lint EXIT CODES — BREAKING for anyone keying on the old ones, which
+#         were accidents: 0 = ran (findings in the payload), 64 = usage, 66 =
+#         EX_NOINPUT for anything that is not a readable regular file. Was: 2 on
+#         a missing file, 13 on permission denied (perl errno), 0 WITH AN EMPTY
+#         PAYLOAD on a directory (an affirmative all-clear on a non-document),
+#         and an indefinite HANG on a FIFO. The input is validated in the driver
+#         now, before perl, which is what kills the hang. A scanner that fails
+#         AFTER that validation is 70 (EX_SOFTWARE), never 66 — the input has
+#         already been proven readable, so blaming it would be a fresh lie.
+#         FRONTMATTER CLASS FIX. -yaml_metadata_block removes pandoc's YAML
+#         reader from the pipeline, so a leading `---…---` block can no longer
+#         FATAL an export whatever it contains; the pre-pandoc pass is the only
+#         frontmatter authority. Its anchor widens to `(?= *\S)` — SPACES ONLY,
+#         matching Obsidian measured on the same shapes: space-indented is
+#         hidden as Properties, tab-indented is shown as text. Its TERMINATOR
+#         follows the same authority, "the next line that is exactly ---": a
+#         closing --- that is the file's last byte still terminates (it would
+#         otherwise be the one shape v1.4.2 started SHOWING after v1.4.1 hid
+#         it), and one carrying trailing whitespace does not. The
+#         frontmatter-kept hint no longer predicts a rendering (it used to
+#         promise "a rule plus text" for blocks whose render then died), and
+#         each shape now gets the disqualifier that actually applies to it.
+#         STDOUT ENVELOPE. convert_one's status line is printed to stdout on
+#         every path — SUCCESS, both SKIPs, every FAILED — and a timeout names
+#         itself in words. It used to reach only the worker log and a GUI toast,
+#         so a headless caller saw nothing at all, either way.
+#         --convert-one, the internal worker flag, now reports itself as
+#         internal (exit 64) instead of a raw `${VAR:?}` bash abort at exit 1.
+#         A degraded vault index — empty, or lost to a failed mktemp (which
+#         also loses the vault root) — says so on stderr instead of silently
+#         handing back the verdict of a run with no vault at all.
 set -euo pipefail
-VERSION="1.4.1"
+VERSION="1.4.2"
 # Prepend the usual per-user tool dirs so a caller that never sourced a login
 # profile (cron, systemd user units, desktop file managers) still finds the
 # toolchain: Homebrew on macOS, ~/.local/bin (install.sh's symlink target) and
@@ -103,7 +154,16 @@ esac
 # raw_attribute removed → untrusted input cannot inject typst passthrough.
 # -pandoc_title_block: without it a note OPENING with %%comment%% (or any
 # leading %-line) is parsed as a pandoc title block and silently swallowed.
-PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute-pandoc_title_block"
+# -yaml_metadata_block (v1.4.2): the pre-pandoc pass already strips the
+# frontmatter it recognizes, so pandoc's YAML reader only ever sees the blocks
+# the pass deliberately KEPT — and on those it was a render FATAL, not a
+# fallback: `---`/tab-indented line/`---` gave "Error parsing YAML metadata …
+# mapping values are not allowed in this context" (pandoc exit 64) and the whole
+# note failed to export. Removing the reader is a CLASS fix: any leading
+# `---…---` block that is invalid YAML now renders as ordinary Markdown instead
+# of aborting, including shapes nobody enumerated. Nothing depends on pandoc
+# metadata here (the stylesheet takes its values via -M/-V and --input).
+PANDOC_FROM="markdown+pipe_tables+strikeout+task_lists+footnotes+tex_math_dollars+lists_without_preceding_blankline+mark+wikilinks_title_after_pipe-citations-raw_attribute-pandoc_title_block-yaml_metadata_block"
 
 # ── `--` end-of-options terminator (v1.3.0) ──
 # Every mode below dispatches on a literal $1 (--lint, --prepass, --convert-one,
@@ -160,13 +220,35 @@ run_timeout() {  # run_timeout SECS cmd...
 #     split — so text/list bodies are left attached and stay tight to the title.
 #     FENCE-AWARE: callout syntax shown inside a ``` / ~~~ code block is untouched.
 # An unreadable source dies (exit!=0) rather than silently emitting an empty DST.
+#
+# v1.4.2 — decode discipline. This was `perl -CSD`, so the note arrived through
+# perl's :utf8 layer, which does NOT validate: one invalid byte and the
+# substitutions below either died (the whole render then reported "FAILED
+# (prepass)") or left the string in an undefined state. The bytes are read RAW
+# and decoded EXPLICITLY and LOSSILY now, so a note with damaged bytes still
+# exports, with U+FFFD where the damage is; `--lint` names those bytes
+# (invalid-utf8). @ARGV is deliberately NOT decoded (-A) here: this pass only
+# ever OPENS the paths it is given and never compares them as strings, and the
+# bytes the shell handed us are exactly what the filesystem wants.
 prepass() {  # prepass SRC DST
-  perl -CSD -e '
+  perl -CS -e '
+    use Encode ();
     local $/; open my $fh, "<", $ARGV[0] or die "cannot read $ARGV[0]: $!\n";
-    my $t = <$fh>;
+    binmode $fh;
+    my $t = Encode::decode("UTF-8", scalar(<$fh>) // "", Encode::FB_DEFAULT);
     $t =~ s/^\x{FEFF}//;
-    if ($t =~ /\A---\r?\n(?=\S)(.*?)\r?\n---\r?\n/s && index($1, ":") >= 0) {
-      $t =~ s/\A---\r?\n.*?\r?\n---\r?\n//s;
+    # v1.4.2 — the anchor was (?=\S). Obsidian parses a SPACE-indented first
+    # line as Properties (hidden) and shows a TAB-indented one as text (YAML
+    # accepts spaces as indentation, never tabs) — measured in Obsidian
+    # 2026-08-22 — so ` *` matches Obsidian on both counts. Mirrored in lint().
+    # The TERMINATOR accepts end-of-string as the line end: `\r?(?:\n|\z)`. A
+    # note whose last byte is the closing `---` has a closing line that IS
+    # exactly `---`, which is what Obsidian terminates on, and it was the one
+    # frontmatter shape v1.4.2 would otherwise have started SHOWING after
+    # v1.4.1 hid it. Deliberately NOT `[ \t]*` before the line end: `---   ` is
+    # not exactly `---`, so Obsidian does not terminate on it and neither do we.
+    if ($t =~ /\A---\r?\n(?= *\S)(.*?)\r?\n---\r?(?:\n|\z)/s && index($1, ":") >= 0) {
+      $t =~ s/\A---\r?\n.*?\r?\n---\r?(?:\n|\z)//s;
     }
     my @ls = split /\n/, $t, -1; my @o;
     # Block comments (v1.2.0): PAIRED lines that are exactly `%%` (outside code
@@ -299,7 +381,9 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   fi
   tmpfile="$(mktemp "${TMP_BASE%/}/mirrorstone.XXXXXX")" || { echo "FAILED (mktemp): $f"; return 1; }
   prepass "$f" "$tmpfile" || { rm -f "$tmpfile"; echo "FAILED (prepass): $f"; return 1; }
-  local rc=0 tmptyp="" tmpout="" kept=""
+  # v1.4.2 — which step we are in, and its budget, so a timeout can name itself
+  # in words instead of leaving the reader to decode "exit 124".
+  local rc=0 tmptyp="" tmpout="" kept="" stage="pandoc" limit=60
   tmptyp="$(mktemp "$dir/.mirrorstone.XXXXXX")" || { rm -f "$tmpfile"; echo "FAILED (mktemp typ): $f"; return 1; }
   tmpout="$(mktemp "$dir/.mirrorstone-out.XXXXXX")" || { rm -f "$tmpfile" "$tmptyp"; echo "FAILED (mktemp out): $f"; return 1; }
   # v1.3.0: the three temps above are removed on every normal path, but a
@@ -337,6 +421,7 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   # root from the doc dir to the vault so vault-relative images/embeds resolve.
   # Deliberately NOT the default — it widens what a malicious note can #image().
   if (( rc == 0 )); then
+    stage="typst"; limit=120
     run_timeout 120 typst compile --root "${eff_vault:-$dir}" --format pdf \
       --input mirrorstone-font="$FONT" \
       --input mirrorstone-os="$OS_NAME" \
@@ -367,6 +452,13 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
   else
     rm -f "$tmpout" 2>/dev/null
     echo "FAILED (exit $rc): $f"
+    # v1.4.2 — 124 is run_timeout's own code (it matches GNU timeout), and it was
+    # the one failure a reader could not act on: no message, no step, no budget.
+    # Named on a SECOND line on purpose — the status line keeps its exact
+    # `FAILED (exit N): FILE` shape, which the parent counts and the editor
+    # extension parses, and the extra line matches neither of the parent's greps
+    # (the same convention the preserved-typst note below already uses).
+    (( rc == 124 )) && echo "timed out after ${limit} s in the ${stage} step"
     [[ -n "$kept" ]] && echo "generated typst kept at $kept (typst's error above refers to it by its previous temp name)"
     return 1
   fi
@@ -375,8 +467,27 @@ convert_one() {  # convert_one FILE PAGESETUP  → echoes status; returns 0/1
 # ── worker mode (used by the parallel fan-out in Task 12) ──
 if (( ! OPTS_END )) && [[ "${1:-}" == "--convert-one" ]]; then
   shift
+  # v1.4.2 — this flag is INTERNAL (the parent exports MIRRORSTONE_PAGESETUP
+  # before the xargs fan-out), and typing it by hand used to hit the raw bash
+  # abort `mirrorstone: line NNN: MIRRORSTONE_PAGESETUP: parameter null or not
+  # set`, exit 1 — a code that collides with "the render failed", so a caller
+  # could not tell a crash from a bad note. Say what the flag is; use the usage code.
+  [[ -n "${MIRRORSTONE_PAGESETUP:-}" ]] || { echo "mirrorstone: --convert-one is an internal worker flag set by the parent process; run '$(basename "$0") <file.md>' instead" >&2; exit 64; }
+  [[ $# -ge 1 ]] || { echo "mirrorstone: --convert-one needs a file argument (internal flag)" >&2; exit 64; }
   rc=0
-  status="$(convert_one "$1" "${MIRRORSTONE_PAGESETUP:?}")" || rc=$?  # || guards set -e
+  status="$(convert_one "$1" "$MIRRORSTONE_PAGESETUP")" || rc=$?  # || guards set -e
+  # v1.4.2 — the status block goes to STDOUT on every path (SUCCESS, both SKIPs,
+  # every FAILED, and the named timeout). It used to be captured into this
+  # variable and written ONLY to the worker log, so a headless caller — which is
+  # the entire CLI audience — saw nothing at all, on success and on failure
+  # alike: 0 bytes of stdout AND 0 bytes of stderr for a skipped or unfindable
+  # file, with the outcome sitting in $TMPDIR/mirrorstone_debug.log and a GUI
+  # toast nobody on a terminal can see. It is also how a 405-assertion suite
+  # stayed green over it: nothing asserted on a stream nothing ever wrote to.
+  # Deliberately NOT gated on MIRRORSTONE_QUIET — that variable silences OS
+  # notifications for callers with their own progress UI, and a caller reading
+  # stdout is the opposite case.
+  printf '%s\n' "$status"
   # Non-fatal log write (matches die()'s pattern): a missing/unwritable log dir
   # must never abort the worker under `set -e`.
   printf '%s\n' "$status" >> "${MIRRORSTONE_WORKER_LOG:-$LOGFILE}" 2>/dev/null || true
@@ -394,28 +505,156 @@ fi
 #    design: pandoc's markdown reader has no sourcepos, and the editor
 #    extension consuming --json needs real positions. Advisory only — exit 0
 #    even with findings. ──
+#
+# ── v1.4.2 decode end-state: `perl -CSA`, was `perl -CSD` ──
+# -A (ADDED): @ARGV is decoded, so $docdir/$vault are CHAR strings. Without it
+#   they stayed BYTE strings while every embed target came out of the -D-decoded
+#   note carrying the UTF8 flag — even a pure-ASCII target like "pic.png". The
+#   concatenation in $resolves ("$docdir/$t") then upgraded the byte path as
+#   Latin-1, producing a double-encoded path that never exists, so EVERY embed
+#   under a non-ASCII directory (every Korean folder) was reported as "the render
+#   will fail" while the render succeeded. Same flag, same reason, as the -CSDA
+#   comment on build_attach_map above; it was simply never propagated to lint.
+#   It also fixes text-mode output: the path printed with each finding is now
+#   real UTF-8 instead of mojibake, so an editor can open file:line:col.
+# -D (DROPPED): the implicit :utf8 layer on every opened handle. It did not
+#   validate, so an invalid byte in the note either killed the scan outright
+#   (exit 255, and the extension got empty JSON) or slipped through and left the
+#   per-line substitutions below undefined — deterministic per input, and
+#   invisible either way. Both handles are read RAW and decoded explicitly now:
+#   the note lossily, reporting the damage as a finding (invalid-utf8), and the
+#   attachment index per record (dropping -D without that second decode would
+#   make every map key a byte string and break every Korean attachment name —
+#   the exact regression the build_attach_map comment records shipping once).
 lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
-  perl -CSD -e '
+  perl -CSA -e '
+    use Encode ();
     my ($fmt, $file, $docdir, $mapf, $vault) = @ARGV;
     local $/; open my $fh, "<", $file or die "cannot read $file: $!\n";
-    my $t = <$fh>; $t =~ s/^\x{FEFF}//;
+    binmode $fh; my $raw = <$fh> // ""; close $fh;
+    # Decode lossily AND report where it hurt, in TWO phases, because the two
+    # halves want different things: exact positions for the few we report, and a
+    # count for the rest.
+    #
+    # Phase 1 walks with FB_QUIET, which returns the decodable prefix and leaves
+    # the remainder in the buffer — so each step learns the offset of one bad
+    # byte plus its line/col in the text produced so far. Each step also
+    # truncates the buffer and shifts the remainder, i.e. it costs O(remaining):
+    # cheap for a bounded number of steps, QUADRATIC if it ran to the end of a
+    # damaged file. It ran to the end in the first cut of this release and cost
+    # 38 s on a 2 MB binary and 3 s on a 232 KB CP949-encoded note — realistic
+    # legacy-Korean input. So it stops at 8, which is all we ever print.
+    #
+    # Phase 2 decodes everything left in ONE pass and derives the count
+    # arithmetically. Both scans are linear.
+    my ($t, $nbad, @badu) = ("", 0);
+    { my $buf = $raw; my ($bl, $bs) = (1, 0);
+      while (length $buf && @badu < 8) {
+        my $c = Encode::decode("UTF-8", $buf, Encode::FB_QUIET);
+        my $p = -1;
+        while (($p = index($c, "\n", $p + 1)) >= 0) { $bl++; $bs = length($t) + $p + 1 }
+        $t .= $c;
+        last unless length $buf;
+        $nbad++;
+        push @badu, [length($raw) - length($buf), $bl, length($t) - $bs + 1];
+        $t .= "\x{FFFD}"; substr($buf, 0, 1) = "";
+      }
+      if (length $buf) {
+        # FB_DEFAULT substitutes U+FFFD per malformation, which is not per BYTE
+        # (a truncated multi-byte sequence is one substitution covering several),
+        # so counting the substitutions would undercount. Count the bytes
+        # instead, exactly: every byte of the remainder either belongs to a
+        # sequence that decoded or is one of the bytes a substitution stands in
+        # for, and re-encoding gives the first group back — a U+FFFD the SOURCE
+        # spelled out was three bytes and still is, hence subtracting only the
+        # substituted ones at three bytes each.
+        my $genuine = () = $buf =~ /\xEF\xBF\xBD/g;
+        my $d = Encode::decode("UTF-8", $buf, Encode::FB_DEFAULT);
+        my $subst = (() = $d =~ /\x{FFFD}/g) - $genuine;
+        my $more = length($buf) - (length(Encode::encode("UTF-8", $d)) - 3 * $subst);
+        $nbad += $more if $more > 0;
+        $t .= $d;
+      }
+    }
+    $t =~ s/^\x{FEFF}//;
     my @ls = split /\n/, $t, -1;
     my @f;
     my $emit = sub { push @f, [@_] };
+    if ($nbad) {
+      my @o = map { $_->[0] } @badu;
+      my %sl; my @l = grep { !$sl{$_}++ } map { $_->[1] } @badu;
+      # No bare ellipsis. Past the 8 we located, we know HOW MANY are left but
+      # not which lines they sit on, so the message says that rather than
+      # trailing a "..." off a line list that may well be complete.
+      my $where = "byte offset(s) " . join(", ", @o) . " on line(s) " . join(", ", @l);
+      $where = "the first " . scalar(@o) . " are at $where, and " . ($nbad - @o) . " more follow"
+        if $nbad > @o;
+      $emit->($badu[0][1], $badu[0][2], "invalid-utf8", "warning",
+        "$nbad byte(s) in this file are not valid UTF-8 - each one reads as U+FFFD and prints as a replacement character; $where");
+    }
     # v1.4.1 — typst has no network access, so a remote image is degraded to a
     # link by the filter rather than FATALing the render. Same scheme test the
     # filter uses (obsidian.lua is_remote).
     my $is_remote = sub { $_[0] =~ m{^[A-Za-z][A-Za-z0-9+.-]*://} ? 1 : 0 };
     my $start = 0;
-    if ($t =~ /\A---\r?\n/) {
-      if ($t =~ /\A(---\r?\n(?=\S)(.*?)\r?\n---\r?\n)/s && index($2, ":") >= 0) {
-        # the prepass strips this block before rendering — skip it here too,
-        # or its urls/%%/--- lines yield findings on lines the PDF never sees
-        # (and the first heading after it would be flagged as an interrupt).
-        my $nl = () = $1 =~ /\n/g; $start = $nl;
+    # v1.4.2 — the frontmatter-kept hint used to end "it renders as a rule plus
+    # text". That was an affirmative prediction of a render that FAILED: pandoc
+    # aborted with a YAML parse error on exactly the shapes this branch reports.
+    # -yaml_metadata_block removed the abort, and every message below is derived
+    # from what the kept block does plus Obsidian measured on the same shape
+    # (2026-08-22) — never from a guess about the PDF.
+    # DETECTION is deliberately wider than the STRIP: `[ \t]*` after the opening
+    # dashes here, never in the prepass. `---   ` is not exactly `---`, so it
+    # must not be stripped — but its output DID change in v1.4.2 (the YAML
+    # reader in pandoc used to swallow such a block), so it needs a hint over
+    # silence. Each branch below names the disqualifier that actually applies to
+    # the shape it matched; the old single message named one reason for all of
+    # them and was therefore wrong for most.
+    if ($t =~ /\A---[ \t]*\r?\n/) {
+      if ($t =~ /\A---[ \t]+\r?\n/) {
+        $emit->(1, 1, "frontmatter-kept", "hint", "the opening line is not exactly --- (it has trailing whitespace), so this block is not frontmatter and renders as ordinary Markdown - Obsidian behavior unverified for this shape; delete the trailing spaces to hide it");
+      } elsif ($t =~ /\A---\r?\n---\r?(?:\n|\z)/) {
+        # DECLARED DIVERGENCE (ratified 2026-08-22): Obsidian HIDES an empty
+        # colon-free block (Properties reads it as empty); the export keeps it,
+        # and pandoc reads the pair as a setext heading whose text is "---".
+        $emit->(1, 1, "frontmatter-kept", "hint", "an empty --- block is hidden by Obsidian but kept by the PDF, where the pair reads as a heading - delete it if you do not want it printed");
+      } elsif ($t =~ /\A---\r?\n[ \t]*\r?\n/) {
+        $emit->(1, 1, "frontmatter-kept", "hint", "the opening --- must be followed DIRECTLY by content, and the next line here is blank - so this block is not frontmatter and renders as ordinary Markdown");
+      } elsif ($t =~ /\A---\r?\n\t/) {
+        # Measured in Obsidian: a TAB-indented first inner line SHOWS as text,
+        # while a SPACE-indented one is hidden as Properties (YAML accepts spaces
+        # as indentation, never tabs). Keeping this block is fidelity, not
+        # divergence — which is why the widened anchor is spaces-only.
+        $emit->(1, 1, "frontmatter-kept", "hint", "a tab is not YAML indentation, so this --- block is not frontmatter - it stays in the document and renders as ordinary Markdown (Obsidian shows it too)");
+      } elsif ($t =~ /\A(---\r?\n(?= *\S)(.*?)\r?\n---\r?(?:\n|\z))/s) {
+        if (index($2, ":") >= 0) {
+          # the prepass strips this block before rendering — skip it here too,
+          # or its urls/%%/--- lines yield findings on lines the PDF never sees
+          # (and the first heading after it would be flagged as an interrupt).
+          # $start counts the lines the strip consumes: newlines in the match,
+          # plus one when the closing `---` ended the FILE and so carried none.
+          # HOLD the match in $m first. A successful match RESETS the capture
+          # variables, and /\n/g has no groups — so testing $1 after counting
+          # through it tests undef, the test is always false, $start is always
+          # one too high, and the first body line after the closing `---` is
+          # never scanned. That silently dropped every finding on that line for
+          # the most ordinary note shape there is (`---`/`tags: x`/`---`/content),
+          # and a blank line after the closer hid it from the suite.
+          my $m = $1;
+          my $nl = () = $m =~ /\n/g; $start = $nl; $start++ unless $m =~ /\n\z/;
+        } else {
+          $emit->(1, 1, "frontmatter-kept", "hint", "this --- block holds no colon, so the pre-pandoc pass leaves it in place and it renders as ordinary Markdown in the PDF");
+        }
       } else {
-        $emit->(1, 1, "frontmatter-kept", "hint", "frontmatter is NOT hidden here (opener must be directly followed by content and contain a colon) - it renders as a rule plus text");
+        $emit->(1, 1, "frontmatter-kept", "hint", "no line that is exactly --- closes this block (a closing line with trailing whitespace or indentation does not count), so it is not frontmatter and renders as ordinary Markdown");
       }
+    } elsif ($t =~ /\A((?:[ \t]*\r?\n)+)---\r?\n(?= *\S).*?\r?\n---\r?(?:\n|\z)/s) {
+      # The F6 shape: one blank line above an otherwise perfect frontmatter
+      # block. Nothing strips it (both anchors are \A) and Obsidian shows it too
+      # (measured), so the render is faithful — but it is worth saying, because
+      # the author almost certainly meant it to be hidden.
+      my $nl = () = $1 =~ /\n/g;
+      $emit->($nl + 1, 1, "frontmatter-kept", "hint", "this looks like frontmatter, but the blank line above the opening --- disqualifies it - the block stays in the document and renders as ordinary Markdown (Obsidian shows it too); delete the blank line to hide it");
     }
     # v1.4.0 — embed-unresolved. Mirrors the RENDER path (obsidian.lua) in order:
     # a file beside the note wins; then, v1.4.1, a target holding a "/" is retried
@@ -438,7 +677,18 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
           # the outer `local $/` (slurp, for reading the note) is still in
           # effect — restore line mode or the whole index reads as ONE record.
           local $/ = "\n";
-          while (my $l = <$mh>) { chomp $l; my ($b) = split /\t/, $l, 2; $amap->{$b} = 1 if defined $b && length $b; }
+          # v1.4.2 — decode each record EXPLICITLY. -D used to do this silently;
+          # without it the keys would be BYTE strings while every embed target
+          # taken from the note is a CHAR string, so no Korean attachment name
+          # could ever match — the exact regression the -CSDA comment on
+          # build_attach_map records having shipped once. Lossy on purpose: a
+          # filename that will not decode cannot match a decoded target anyway
+          # (and only Linux lets such a name exist — APFS refuses to create one).
+          binmode $mh;
+          while (my $l = <$mh>) {
+            $l = Encode::decode("UTF-8", $l, Encode::FB_DEFAULT);
+            chomp $l; my ($b) = split /\t/, $l, 2; $amap->{$b} = 1 if defined $b && length $b;
+          }
           close $mh;
         }
       }
@@ -651,6 +901,22 @@ if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   fmt="text"
   [[ "${1:-}" == "--json" ]] && { fmt="json"; shift; }
   [[ $# -ge 1 ]] || { echo "Usage: $(basename "$0") --lint [--json] <file.md>" >&2; exit 64; }
+  # ── v1.4.2: the --lint exit-code contract, validated HERE, before perl ──
+  # 0 = lint ran (findings, if any, are in the payload) · 64 = usage
+  # 66 = EX_NOINPUT: the argument is not a readable regular file.
+  # BREAKING, deliberately: the old codes were accidents of whatever perl did.
+  # A missing file leaked errno as 2 and an unreadable one as 13, a DIRECTORY
+  # exited 0 with an empty payload — an affirmative all-clear on something that
+  # is not a document — and a FIFO made perl block in open() forever, so
+  # `--lint` on one never returned at all. Every one of those is now 66, and
+  # the not-a-regular-file test is what kills the hang: perl is never handed a
+  # path it would block on. -e before -f so a dangling symlink says so; -f
+  # follows symlinks, so a link to a real note still lints.
+  if   [[ ! -e "$1" ]]; then echo "mirrorstone: cannot read $1: No such file or directory" >&2; exit 66
+  elif [[ -d "$1" ]];   then echo "mirrorstone: cannot lint $1: is a directory" >&2; exit 66
+  elif [[ ! -f "$1" ]]; then echo "mirrorstone: cannot lint $1: not a regular file" >&2; exit 66
+  elif [[ ! -r "$1" ]]; then echo "mirrorstone: cannot read $1: Permission denied" >&2; exit 66
+  fi
   # v1.4.0: embed-unresolved needs the note's own directory (to probe for a
   # doc-relative attachment) and, when MIRRORSTONE_VAULT_ROOT is exported to the
   # LINT invocation too and the note lives under it, the same vault index the
@@ -660,14 +926,36 @@ if (( ! OPTS_END )) && [[ "${1:-}" == "--lint" ]]; then
   # does the same — typst --root IS the vault for a note inside it).
   lintdir="$(cd "$(dirname -- "$1")" 2>/dev/null && pwd)" || lintdir=""
   lintmap=""; lintvault=""
+  # v1.4.2 — this used to be one condition with a single silent `else`, which
+  # conflated three different states: "the note is not under the vault" (fine,
+  # the intended default), "mktemp failed" and "the index came out empty". The
+  # last two degrade the verdict — lint then reports embeds that render fine —
+  # and both were completely silent, which is how a degraded run was
+  # indistinguishable from a healthy one for a whole afternoon (F-11). Split
+  # apart, and each degraded state says so on stderr. Advisory only: stdout and
+  # the exit code are unchanged, exactly as the v1.4.0 out-of-vault warning is.
   if [[ -n "$lintdir" && -n "${MIRRORSTONE_VAULT_ROOT:-}" ]] && lvr="$(cd "$MIRRORSTONE_VAULT_ROOT" 2>/dev/null && pwd)"; then
-    if [[ "$lintdir" == "$lvr" || "$lintdir" == "$lvr"/* ]] && lintmap="$(mktemp "${TMP_BASE%/}/mirrorstone_lmap.XXXXXX" 2>/dev/null)"; then
-      trap 'rm -f "$lintmap"' EXIT INT TERM
-      build_attach_map "$lvr" "$lintmap"
-      lintvault="$lvr"
-    else lintmap=""; fi
+    if [[ "$lintdir" == "$lvr" || "$lintdir" == "$lvr"/* ]]; then
+      if lintmap="$(mktemp "${TMP_BASE%/}/mirrorstone_lmap.XXXXXX" 2>/dev/null)"; then
+        trap 'rm -f "$lintmap"' EXIT INT TERM
+        build_attach_map "$lvr" "$lintmap"
+        lintvault="$lvr"
+        [[ -s "$lintmap" ]] || echo "mirrorstone: warning: the vault attachment index for $lvr is EMPTY (no image files found, or the vault directory could not be listed); a bare ![[image.png]] can only be judged doc-relative, so lint may report embeds that render fine" >&2
+      else
+        lintmap=""
+        echo "mirrorstone: warning: could not create the vault attachment index (mktemp failed under ${TMP_BASE%/}); vault-wide resolution AND vault-root path resolution are both off for this run, so lint may report embeds that render fine" >&2
+      fi
+    fi
   fi
-  lint "$fmt" "$1" "$lintdir" "$lintmap" "$lintvault"
+  # 70 = EX_SOFTWARE, not 66. The four tests above already PROVED the argument is
+  # a readable regular file, so anything nonzero from here is the scanner
+  # failing, not the input: a perl that cannot start (PERL5OPT naming a missing
+  # module), or SIGPIPE when the caller closes the stream early
+  # (`--lint --json big.md | head -1`, which is 141 and easy to hit on a note
+  # with a large findings stream). Reporting either as "not a readable regular
+  # file" is exactly the class of lie this release exists to remove.
+  lint "$fmt" "$1" "$lintdir" "$lintmap" "$lintvault" \
+    || { lrc=$?; echo "mirrorstone: the lint scanner failed (exit $lrc)" >&2; exit 70; }
   exit 0
 fi
 

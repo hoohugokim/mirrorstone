@@ -739,8 +739,9 @@ lint() {  # lint FORMAT FILE DOCDIR ATTACH_MAP VAULT_ROOT
       if ($l =~ /^ {0,3}(`{3,}|~{3,})[ \t]*(\w*)/) {
         my ($ch, $len) = (substr($1, 0, 1), length($1));
         if ($fc eq "") {
-          if ($2 =~ /^(?:mermaid|dataview|dataviewjs|tasks|query)$/) {
-            $emit->($ln, 1, "plugin-block", "hint", "$2 block renders as a plain code box in the PDF");
+          my $lang = $2;
+          if ($lang =~ /^(?:mermaid|dataview|dataviewjs|tasks|query)$/) {
+            $emit->($ln, 1, "plugin-block", "hint", "$lang block renders as a plain code box in the PDF");
           }
           $fc = $ch; $fl = $len;
         } elsif ($ch eq $fc && $len >= $fl) { $fc = ""; $fl = 0; }

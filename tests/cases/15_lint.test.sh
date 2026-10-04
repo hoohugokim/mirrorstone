@@ -35,6 +35,7 @@ assert_contains "$out" '"code":"quote-interrupt"' '15 lint: quote-interrupt foun
 assert_contains "$out" '"code":"task-state-nonstandard"' '15 lint: [/] state flagged'
 assert_contains "$out" '"code":"embed-note"' '15 lint: note transclusion hinted'
 assert_contains "$out" '"code":"plugin-block"' '15 lint: mermaid fence hinted'
+assert_contains "$out" '"message":"mermaid block renders as a plain code box in the PDF"' '15 lint: plugin-block names mermaid'
 assert_contains "$out" '"code":"comment-unpaired"' '15 lint: unpaired %% warned'
 assert_not_contains "$out" '"line":18' '15 lint: fenced heading not flagged'
 assert_not_contains "$out" '"line":19' '15 lint: fenced task state not flagged'
